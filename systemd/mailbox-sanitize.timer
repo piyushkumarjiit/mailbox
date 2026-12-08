@@ -1,0 +1,10 @@
+[Unit]
+Description=Fallback 60s timer for Mailbox Sanitizer
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

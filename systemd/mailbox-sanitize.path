@@ -1,0 +1,9 @@
+[Unit]
+Description=Trigger Mailbox Sanitizer when quarantine is non-empty
+
+[Path]
+DirectoryNotEmpty=/var/lib/mailbox/quarantine
+Unit=mailbox-sanitize.service
+
+[Install]
+WantedBy=multi-user.target
