@@ -9,7 +9,7 @@ from mailbox_intake.errors import MailboxError
 _ANSI_ESCAPE_RE = re.compile(
     r"\x1b\[[0-?]*[ -/]*[@-~]"
     r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"
-    r"|\x1b[PX^_](?:[^\x1b]|\x1b(?!\\))*\x1b\\"
+    r"|\x1b[PX^_][^\x1b]*\x1b\\"
     r"|\x1b"
 )
 

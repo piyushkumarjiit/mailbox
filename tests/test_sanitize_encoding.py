@@ -40,6 +40,13 @@ def test_strip_hidden_ansi_csi_osc_dcs_and_bare_esc() -> None:
     assert res.hidden_chars_stripped >= 4
 
 
+def test_strip_hidden_unterminated_dcs_prefixes_linear_time() -> None:
+    payload = "\x1bP" * 50000 + "ok"
+    res = strip_hidden(payload)
+    assert res.text == "P" * 50000 + "ok"
+    assert res.hidden_chars_stripped == 50000
+
+
 def test_strip_hidden_controls_c0_del_c1() -> None:
     payload = "a\x00b\x07c\x1fd\x7fe\x80f\x9fg"
     res = strip_hidden(payload)
