@@ -21,14 +21,20 @@ sudo /opt/mailbox/scripts/mailbox-harden.sh harden
 2. In Gmail settings: enable IMAP, disable Conversation View, create label `Quarantine`, and add one negative exact-sender filter (`-{from:"alice@gmail.com"}`) -> Skip Inbox + Apply label `Quarantine`.
 3. Populate `/etc/mailbox/mail.env` (`0600 mailbox-poller:mailbox-poller`) and `/etc/mailbox/allowlist.txt` (`0640 root:mailbox-poller`), then re-run `sudo /opt/mailbox/scripts/mailbox-harden.sh verify`.
 
-## 4. Install systemd units
+## 4. Create the isolated network namespace (`mailbox-gmail`)
+```bash
+sudo /opt/mailbox/scripts/mailbox-netns.sh setup
+```
+This creates `mailbox-gmail`, wires a veth pair with host NAT, and installs the deny-by-default `nftables` policy (egress is restricted to resolved `imap.gmail.com:993` IPs during each poll).
+
+## 5. Install systemd units
 ```bash
 sudo cp /opt/mailbox/systemd/mailbox-*.{service,timer,path} /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now mailbox-sanitize.path mailbox-sanitize.timer mailbox-poll.timer
 ```
 
-## 5. Register Firstmate pull-only check shim (zero Firstmate PRs)
+## 6. Register Firstmate pull-only check shim (zero Firstmate PRs)
 ```bash
 install -m 0700 -o agentic -g agentic /opt/mailbox/scripts/firstmate-mailbox-check.sh \
   /home/agentic/firstmate/state/mailbox.check.sh
@@ -37,7 +43,7 @@ FM_HOME=/home/agentic/firstmate /home/agentic/firstmate/bin/fm-check-register.sh
 ```
 Add the standing rule in `/home/agentic/firstmate/data/captain.md`: never open `/var/lib/mailbox/released/<id>.txt` on wake; hold if `state/.afk` exists; send only the opaque `file://` link when available; read only after explicit captain approval.
 
-## 6. Verify isolation and operations
+## 7. Verify isolation and operations
 - Probe isolation before adding real credentials: `sudo /opt/mailbox/scripts/host-integration-probe.sh`
 - Retention GC (30d `released`/`rejected`/`archive`, 24h `quarantine`): `sudo /opt/mailbox/scripts/mailbox-gc.sh gc`
 - Emergency stop: `sudo /opt/mailbox/scripts/mailbox-gc.sh emergency-stop`

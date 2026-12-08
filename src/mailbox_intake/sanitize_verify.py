@@ -123,8 +123,11 @@ def write_rejection(msg_id: str, error_code: str, *, paths: MailboxPaths) -> Pat
 
 
 def _publish_staging_file(staging_path: Path, released_path: Path, raw: bytes) -> None:
-    """Chmod 0440, fsync, and atomically move staging_path to released_path."""
+    """Chgrp to released_dir's group, chmod 0440, fsync, and atomically move."""
     assert_no_symlink_or_hardlink(released_path)
+    released_gid = released_path.parent.stat().st_gid
+    if staging_path.stat().st_gid != released_gid:
+        os.chown(staging_path, -1, released_gid)
     os.chmod(staging_path, 0o440)
     fd = os.open(staging_path, os.O_RDONLY)
     try:

@@ -64,9 +64,10 @@ verify_entry() {
     [ "$owner" = "$expected_owner" ] || die "unexpected owner $owner on $path (expected $expected_owner)"
   fi
 
+  local perm_mode=${expected_mode: -3}
   local g_perm o_perm
-  g_perm=$(mode_to_perm "${expected_mode:1:1}")
-  o_perm=$(mode_to_perm "${expected_mode:2:1}")
+  g_perm=$(mode_to_perm "${perm_mode:1:1}")
+  o_perm=$(mode_to_perm "${perm_mode:2:1}")
 
   local acl_out line saw_group=0 saw_other=0
   acl_out=$(getfacl -p "$path")
@@ -109,9 +110,13 @@ apply_entry() {
     [ "$nlink" = "1" ] || die "hardlink not permitted (nlink=$nlink): $path"
   fi
   setfacl -b "$path"
-  chmod "0$mode" "$path"
   if [ -d "$path" ]; then
     chmod ug-s "$path"
+  fi
+  if [ "${#mode}" -eq 4 ]; then
+    chmod "$mode" "$path"
+  else
+    chmod "0$mode" "$path"
   fi
   if [ "$NO_CHOWN" -eq 0 ]; then
     chown "$owner" "$path"
@@ -123,9 +128,9 @@ dir_specs() {
 $ETC_DIR|750|root:mailbox-poller
 $VAR_LIB_DIR|755|root:root
 $VAR_LIB_DIR/state|700|mailbox-poller:mailbox-poller
-$VAR_LIB_DIR/quarantine|750|mailbox-poller:mailbox-sanitizer
+$VAR_LIB_DIR/quarantine|2750|mailbox-poller:mailbox-sanitizer
 $VAR_LIB_DIR/staging|700|mailbox-sanitizer:mailbox-sanitizer
-$VAR_LIB_DIR/released|750|mailbox-sanitizer:mailbox-readers
+$VAR_LIB_DIR/released|2750|mailbox-sanitizer:mailbox-readers
 $VAR_LIB_DIR/rejected|700|mailbox-sanitizer:mailbox-sanitizer
 $VAR_LIB_DIR/archive|700|mailbox-sanitizer:mailbox-sanitizer
 $VAR_LIB_DIR/sanitizer-state|700|mailbox-sanitizer:mailbox-sanitizer

@@ -302,3 +302,55 @@ def test_sanitizer_handles_fs_errors_and_missing_id_without_crashing(
     assert rc == 1
     captured = capsys.readouterr()
     assert captured.err.strip() == "error=ERR_INVALID_ID"
+
+
+def test_handoff_quarantine_setgid_and_publish_aligns_group(
+    mailbox_paths: MailboxPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from types import SimpleNamespace
+    from mailbox_intake.poller import FetchedMessage, _write_quarantine_bundle
+    from mailbox_intake.auth import AuthResult
+    from mailbox_intake.sanitize_verify import _publish_staging_file
+
+    # Poller -> sanitizer handoff: quarantine bundle is created inside quarantine_dir
+    # with mode 0o640 so setgid on quarantine_dir grants the sanitizer group read access.
+    msg = FetchedMessage(
+        uidvalidity=1,
+        uid=42,
+        message_id="<msg1@gmail.com>",
+        auth=AuthResult(authenticated_from="alice@gmail.com", auth_evidence={"dmarc": "pass", "dkim": "pass", "spf": "pass"}),
+        subject_raw="Hi",
+        body_new_raw="Hello",
+        body_quoted_raw="",
+        truncated=False,
+        images_skipped_pre_approval=0,
+    )
+    msg_id = _write_quarantine_bundle(mailbox_paths.quarantine_dir, msg, "2026-12-07T00:00:00Z", {})
+    q_path = mailbox_paths.quarantine_dir / f"{msg_id}.json"
+    assert (q_path.stat().st_mode & 0o777) == 0o640
+
+    # Sanitizer -> mailbox-readers handoff: _publish_staging_file aligns group to
+    # released_dir.st_gid when staging_path and released_dir differ in group.
+    staging_file = mailbox_paths.staging_dir / f"{msg_id}.txt"
+    released_file = mailbox_paths.released_dir / f"{msg_id}.txt"
+    staging_file.write_bytes(b"clean")
+
+    chown_calls: list[tuple[Path, int, int]] = []
+    real_stat = Path.stat
+
+    def fake_stat(self: Path, *args, **kwargs):
+        st = real_stat(self, *args, **kwargs)
+        if self == mailbox_paths.released_dir:
+            return SimpleNamespace(**{k: getattr(st, k) for k in dir(st) if k.startswith("st_") and k != "st_gid"}, st_gid=st.st_gid + 1)
+        return st
+
+    monkeypatch.setattr(Path, "stat", fake_stat)
+    monkeypatch.setattr(os, "chown", lambda p, uid, gid: chown_calls.append((Path(p), uid, gid)))
+
+    _publish_staging_file(staging_file, released_file, b"clean")
+    assert len(chown_calls) == 1
+    assert chown_calls[0][0] == staging_file
+    assert chown_calls[0][1] == -1
+    assert chown_calls[0][2] == real_stat(mailbox_paths.released_dir).st_gid + 1
+    assert (released_file.stat().st_mode & 0o777) == 0o440
