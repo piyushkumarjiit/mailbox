@@ -8,9 +8,6 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 HARDEN_SH="$ROOT/scripts/mailbox-harden.sh"
 NETNS_SH="$ROOT/scripts/mailbox-netns.sh"
 
-command -v setfacl >/dev/null 2>&1 || { echo "skip: setfacl not found"; exit 0; }
-command -v getfacl >/dev/null 2>&1 || { echo "skip: getfacl not found"; exit 0; }
-
 TMP_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/mailbox-pr2-test.XXXXXX")
 trap 'rm -rf "$TMP_ROOT"' EXIT
 
@@ -28,6 +25,11 @@ assert_contains() {
 }
 
 test_harden_and_verify() {
+  if ! command -v setfacl >/dev/null 2>&1 || ! command -v getfacl >/dev/null 2>&1; then
+    echo "skip: test_harden_and_verify (setfacl/getfacl not found)"
+    return 0
+  fi
+
   local parent="$TMP_ROOT/parent"
   local etc_dir="$parent/etc-mailbox"
   local var_dir="$parent/var-lib-mailbox"
@@ -69,11 +71,33 @@ test_harden_and_verify() {
   fi
   chmod 0600 "$etc_dir/mail.env"
 
-  setfacl -m "o::r--" "$var_dir/state"
+  setfacl -m "d:o::r--" "$var_dir/state"
+  [ "$(stat -c '%a' "$var_dir/state")" = "700" ] || fail "default ACL must leave mode 700"
   if "$HARDEN_SH" verify --etc-dir "$etc_dir" --var-lib-dir "$var_dir" --no-chown 2>/dev/null; then
-    fail "verify must reject surviving other ACL"
+    fail "verify must reject surviving default ACL"
   fi
   setfacl -b "$var_dir/state" && chmod 0700 "$var_dir/state"
+
+  ln -s "$TMP_ROOT/nonexistent" "$etc_dir/dangling"
+  if "$HARDEN_SH" verify --etc-dir "$etc_dir" --var-lib-dir "$var_dir" --no-chown 2>/dev/null; then
+    fail "verify must reject dangling symlink in etc_dir"
+  fi
+  rm -f "$etc_dir/dangling"
+
+  printf 'extra\n' > "$etc_dir/extra.txt"
+  chmod 0644 "$etc_dir/extra.txt"
+  if "$HARDEN_SH" verify --etc-dir "$etc_dir" --var-lib-dir "$var_dir" --no-chown 2>/dev/null; then
+    fail "verify must reject permissive extra file in etc_dir"
+  fi
+  rm -f "$etc_dir/extra.txt"
+
+  mv "$etc_dir/mail.env" "$TMP_ROOT/mail.env.bak"
+  mkdir -m 0600 "$etc_dir/mail.env"
+  if "$HARDEN_SH" verify --etc-dir "$etc_dir" --var-lib-dir "$var_dir" --no-chown 2>/dev/null; then
+    fail "verify must reject non-regular mail.env"
+  fi
+  rmdir "$etc_dir/mail.env"
+  mv "$TMP_ROOT/mail.env.bak" "$etc_dir/mail.env"
 
   ln -s "$etc_dir/mail.env" "$var_dir/released/link.txt"
   if "$HARDEN_SH" verify --etc-dir "$etc_dir" --var-lib-dir "$var_dir" --no-chown 2>/dev/null; then

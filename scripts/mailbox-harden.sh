@@ -40,9 +40,13 @@ mode_to_perm() {
 }
 
 verify_entry() {
-  local path=$1 expected_mode=$2 expected_owner=$3
-  [ -e "$path" ] || die "missing path: $path"
+  local path=$1 expected_type=$2 expected_mode=$3 expected_owner=$4
   [ ! -L "$path" ] || die "symlink not permitted: $path"
+  [ -e "$path" ] || die "missing path: $path"
+  case "$expected_type" in
+    d) [ -d "$path" ] || die "expected directory: $path" ;;
+    f) [ -f "$path" ] || die "expected regular file: $path" ;;
+  esac
 
   if [ -f "$path" ]; then
     local nlink
@@ -90,8 +94,13 @@ verify_entry() {
 }
 
 apply_entry() {
-  local path=$1 mode=$2 owner=$3
+  local path=$1 expected_type=$2 mode=$3 owner=$4
   [ ! -L "$path" ] || die "symlink not permitted: $path"
+  [ -e "$path" ] || die "missing path: $path"
+  case "$expected_type" in
+    d) [ -d "$path" ] || die "expected directory: $path" ;;
+    f) [ -f "$path" ] || die "expected regular file: $path" ;;
+  esac
   if [ -f "$path" ]; then
     local nlink
     nlink=$(stat -c '%h' "$path")
@@ -122,18 +131,22 @@ EOF
 }
 
 walk_children() {
-  local action=$1 dir=$2 file_mode=$3 owner=$4 entry
-  while IFS= read -r -d '' entry; do
+  local action=$1 dir=$2 dir_mode=$3 file_mode=$4 owner=$5 entry find_pid
+  while IFS= read -r -d '' entry <&3; do
     if [ -L "$entry" ]; then
       die "symlink not permitted: $entry"
+    elif [ "$entry" = "$ETC_DIR/mail.env" ]; then
+      "$action" "$entry" "f" "600" "mailbox-poller:mailbox-poller"
     elif [ -d "$entry" ]; then
-      "$action" "$entry" "700" "$owner"
+      "$action" "$entry" "d" "$dir_mode" "$owner"
     elif [ -f "$entry" ]; then
-      "$action" "$entry" "$file_mode" "$owner"
+      "$action" "$entry" "f" "$file_mode" "$owner"
     else
       die "unsupported file type: $entry"
     fi
-  done < <(find "$dir" -mindepth 1 -print0)
+  done 3< <(find "$dir" -mindepth 1 -print0)
+  find_pid=$!
+  wait "$find_pid" || die "find failed on $dir"
 }
 
 run_action() {
@@ -145,19 +158,14 @@ run_action() {
     if [ "$action" = "apply_entry" ]; then
       mkdir -p "$path"
     fi
-    "$action" "$path" "$mode" "$owner"
+    "$action" "$path" "d" "$mode" "$owner"
   done < <(dir_specs)
 
-  if [ -e "$ETC_DIR/mail.env" ]; then
-    "$action" "$ETC_DIR/mail.env" "600" "mailbox-poller:mailbox-poller"
-  fi
-  if [ -e "$ETC_DIR/allowlist.txt" ]; then
-    "$action" "$ETC_DIR/allowlist.txt" "640" "root:mailbox-poller"
-  fi
+  walk_children "$action" "$ETC_DIR" "750" "640" "root:mailbox-poller"
 
   local sub sub_owner fmode
   while IFS='|' read -r sub fmode sub_owner; do
-    walk_children "$action" "$VAR_LIB_DIR/$sub" "$fmode" "$sub_owner"
+    walk_children "$action" "$VAR_LIB_DIR/$sub" "700" "$fmode" "$sub_owner"
   done <<EOF
 state|600|mailbox-poller:mailbox-poller
 quarantine|640|mailbox-poller:mailbox-sanitizer

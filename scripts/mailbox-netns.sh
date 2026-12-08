@@ -10,6 +10,7 @@ IMAP_HOST="${MAILBOX_IMAP_HOST:-imap.gmail.com}"
 NETNS_NAME="${MAILBOX_NETNS:-mailbox-gmail}"
 POLLER_USER="${MAILBOX_POLLER_USER:-mailbox-poller}"
 DRY_RUN=0
+TMP_HOSTS=""
 
 usage() {
   cat <<'EOF'
@@ -144,16 +145,20 @@ run_wrapped() {
   ip netns list | awk '{print $1}' | grep -Fxq "$NETNS_NAME" \
     || die "network namespace does not exist: $NETNS_NAME"
 
-  local uid gid tmp_hosts
+  local uid gid
   uid=$(id -u "$POLLER_USER") || die "unknown user: $POLLER_USER"
   gid=$(id -g "$POLLER_USER") || die "unknown group for user: $POLLER_USER"
-  tmp_hosts=$(mktemp "${TMPDIR:-/tmp}/mailbox-hosts.XXXXXX")
-  chmod 0444 "$tmp_hosts"
-  printf '%s\n' "$hosts_content" > "$tmp_hosts"
+  TMP_HOSTS=$(mktemp "${TMPDIR:-/tmp}/mailbox-hosts.XXXXXX")
+  printf '%s\n' "$hosts_content" > "$TMP_HOSTS"
+  chmod 0444 "$TMP_HOSTS"
 
   cleanup() {
-    ip netns exec "$NETNS_NAME" nft delete table inet mailbox_egress >/dev/null 2>&1 || true
-    rm -f "$tmp_hosts"
+    ip netns exec "$NETNS_NAME" nft flush set inet mailbox_egress allowed_v4 >/dev/null 2>&1 || true
+    ip netns exec "$NETNS_NAME" nft flush set inet mailbox_egress allowed_v6 >/dev/null 2>&1 || true
+    if [ -n "${TMP_HOSTS:-}" ]; then
+      rm -f "$TMP_HOSTS"
+      TMP_HOSTS=""
+    fi
   }
   trap cleanup EXIT
 
@@ -162,12 +167,12 @@ run_wrapped() {
   # shellcheck disable=SC2016
   ip netns exec "$NETNS_NAME" \
     unshare --mount --propagation private \
-    sh -c '
+    sh -eu -c '
       hosts_file=$1; uid=$2; gid=$3; shift 3
       mount --bind "$hosts_file" /etc/hosts
       mount -o remount,ro,bind /etc/hosts
       exec setpriv --reuid="$uid" --regid="$gid" --clear-groups --no-new-privs -- "$@"
-    ' _ "$tmp_hosts" "$uid" "$gid" "$@"
+    ' _ "$TMP_HOSTS" "$uid" "$gid" "$@"
 }
 
 main() {
