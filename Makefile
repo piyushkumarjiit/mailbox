@@ -17,5 +17,6 @@ lint:
 
 test:
 	$(PYTEST) -q
+	bash tests/test_harden_netns.sh
 
 check: lint test

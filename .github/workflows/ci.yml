@@ -18,7 +18,7 @@ jobs:
           python3 -m pip install --upgrade pip
           pip install pytest ruff
           sudo apt-get update
-          sudo apt-get install -y shellcheck
+          sudo apt-get install -y shellcheck acl
       - name: Check formatting
         run: ruff format --check src tests
       - name: Run checks
