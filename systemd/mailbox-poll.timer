@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Mailbox Gmail Poller every 120s
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=120s
+RandomizedDelaySec=15s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

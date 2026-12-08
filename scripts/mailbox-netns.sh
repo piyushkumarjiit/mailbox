@@ -10,12 +10,18 @@ set -euo pipefail
 IMAP_HOST="${MAILBOX_IMAP_HOST:-imap.gmail.com}"
 NETNS_NAME="${MAILBOX_NETNS:-mailbox-gmail}"
 POLLER_USER="${MAILBOX_POLLER_USER:-mailbox-poller}"
+VETH_HOST="${MAILBOX_VETH_HOST:-veth-mbx-host}"
+VETH_NS="${MAILBOX_VETH_NS:-veth-mbx-ns}"
+HOST_CIDR="${MAILBOX_NETNS_HOST_CIDR:-10.200.200.1/30}"
+NS_CIDR="${MAILBOX_NETNS_NS_CIDR:-10.200.200.2/30}"
+UPLINK_IFACE="${MAILBOX_UPLINK_IFACE:-}"
 DRY_RUN=0
 TMP_HOSTS=""
 
 usage() {
   cat <<'EOF'
 Usage:
+  mailbox-netns.sh setup [--dry-run] [--netns NAME] [--uplink IFACE] [--host-cidr CIDR] [--ns-cidr CIDR]
   mailbox-netns.sh render-nft [--host HOST]
   mailbox-netns.sh render-hosts [--host HOST]
   mailbox-netns.sh run [--dry-run] [--host HOST] [--netns NAME] [--user USER] -- <cmd...>
@@ -118,6 +124,79 @@ render_private_hosts() {
   done
 }
 
+setup_netns() {
+  local host_ip=${HOST_CIDR%/*}
+  local ns_ip=${NS_CIDR%/*}
+  local uplink=${UPLINK_IFACE:-}
+  local base_ruleset nat_ruleset
+  base_ruleset=$(render_nft_ruleset "" "")
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    [ -n "$uplink" ] || uplink="<default-uplink>"
+    nat_ruleset=$(cat <<EOF
+table ip mailbox_nat
+delete table ip mailbox_nat
+table ip mailbox_nat {
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr $ns_ip oifname "$uplink" masquerade
+  }
+}
+EOF
+)
+    printf 'ip netns add %q\n' "$NETNS_NAME"
+    printf 'ip link add %q type veth peer name %q\n' "$VETH_HOST" "$VETH_NS"
+    printf 'ip link set %q netns %q\n' "$VETH_NS" "$NETNS_NAME"
+    printf 'ip addr replace %q dev %q && ip link set %q up\n' "$HOST_CIDR" "$VETH_HOST" "$VETH_HOST"
+    printf 'ip -n %q addr replace %q dev %q && ip -n %q link set %q up\n' \
+      "$NETNS_NAME" "$NS_CIDR" "$VETH_NS" "$NETNS_NAME" "$VETH_NS"
+    printf 'ip -n %q route replace default via %q\n' "$NETNS_NAME" "$host_ip"
+    printf 'sysctl -q -w net.ipv4.ip_forward=1\n'
+    printf '# --- host nat ---\n%s\n' "$nat_ruleset"
+    printf '# --- netns deny-by-default (%s) ---\n%s\n' "$NETNS_NAME" "$base_ruleset"
+    return 0
+  fi
+
+  [ "$(id -u)" -eq 0 ] || die "must run as root (or use --dry-run)"
+  local tool
+  for tool in ip nft sysctl awk; do
+    command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
+  done
+
+  if [ -z "$uplink" ]; then
+    uplink=$(ip route show default | awk '/^default/ {print $5; exit}')
+    [ -n "$uplink" ] || die "unable to determine default uplink interface; pass --uplink"
+  fi
+
+  if ! ip netns list | awk '{print $1}' | grep -Fxq "$NETNS_NAME"; then
+    ip netns add "$NETNS_NAME"
+  fi
+  if ! ip link show dev "$VETH_HOST" >/dev/null 2>&1; then
+    ip link add "$VETH_HOST" type veth peer name "$VETH_NS"
+  fi
+  if ip link show dev "$VETH_NS" >/dev/null 2>&1; then
+    ip link set "$VETH_NS" netns "$NETNS_NAME"
+  fi
+  ip addr replace "$HOST_CIDR" dev "$VETH_HOST"
+  ip link set "$VETH_HOST" up
+  ip -n "$NETNS_NAME" addr replace "$NS_CIDR" dev "$VETH_NS"
+  ip -n "$NETNS_NAME" link set "$VETH_NS" up
+  ip -n "$NETNS_NAME" route replace default via "$host_ip"
+  sysctl -q -w net.ipv4.ip_forward=1
+
+  nft -f - <<EOF
+table ip mailbox_nat
+delete table ip mailbox_nat
+table ip mailbox_nat {
+  chain postrouting {
+    type nat hook postrouting priority srcnat; policy accept;
+    ip saddr $ns_ip oifname "$uplink" masquerade
+  }
+}
+EOF
+  printf '%s\n' "$base_ruleset" | ip netns exec "$NETNS_NAME" nft -f -
+}
+
 run_wrapped() {
   local v4=$1 v6=$2
   shift 2
@@ -186,7 +265,7 @@ main() {
       [ -n "$cmd" ]
       exit 0
       ;;
-    render-nft|render-hosts|run)
+    setup|render-nft|render-hosts|run)
       shift
       ;;
     *)
@@ -211,6 +290,21 @@ main() {
         POLLER_USER=$2
         shift 2
         ;;
+      --uplink)
+        [ "$#" -ge 2 ] || die "--uplink requires an argument"
+        UPLINK_IFACE=$2
+        shift 2
+        ;;
+      --host-cidr)
+        [ "$#" -ge 2 ] || die "--host-cidr requires an argument"
+        HOST_CIDR=$2
+        shift 2
+        ;;
+      --ns-cidr)
+        [ "$#" -ge 2 ] || die "--ns-cidr requires an argument"
+        NS_CIDR=$2
+        shift 2
+        ;;
       --dry-run)
         DRY_RUN=1
         shift
@@ -224,6 +318,11 @@ main() {
         ;;
     esac
   done
+
+  if [ "$cmd" = "setup" ]; then
+    setup_netns
+    return 0
+  fi
 
   local resolved v4="" v6="" line
   resolved=$(resolve_ips "$IMAP_HOST")

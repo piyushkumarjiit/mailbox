@@ -1,0 +1,21 @@
+[Unit]
+Description=Mailbox Stage 3 Offline Sanitizer Pipeline
+
+[Service]
+Type=oneshot
+User=mailbox-sanitizer
+Group=mailbox-sanitizer
+SupplementaryGroups=mailbox-readers
+Environment=PYTHONPATH=/opt/mailbox/src
+ExecStart=/usr/bin/python3 -m mailbox_intake.sanitizer_cli
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=256M
+CPUQuota=50%
+TimeoutStartSec=30s
+ReadOnlyPaths=/var/lib/mailbox/quarantine
+ReadWritePaths=/var/lib/mailbox/staging /var/lib/mailbox/released /var/lib/mailbox/rejected /var/lib/mailbox/sanitizer-state

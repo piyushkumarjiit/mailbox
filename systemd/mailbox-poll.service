@@ -1,0 +1,19 @@
+[Unit]
+Description=Mailbox Gmail Stage 1/2 Poller (isolated netns)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PYTHONPATH=/opt/mailbox/src
+ExecStart=/opt/mailbox/scripts/mailbox-netns.sh run -- /usr/bin/python3 -m mailbox_intake.poller
+TimeoutStartSec=45s
+MemoryMax=256M
+CPUQuota=50%
+TasksMax=32
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadOnlyPaths=/etc/mailbox
+ReadWritePaths=/var/lib/mailbox/state /var/lib/mailbox/quarantine

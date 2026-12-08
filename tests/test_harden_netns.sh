@@ -54,10 +54,11 @@ test_harden_and_verify() {
   [ "$(stat -c '%a' "$etc_dir/mail.env")" = "600" ] || fail "mail.env mode must be 600"
   [ "$(stat -c '%a' "$etc_dir/allowlist.txt")" = "640" ] || fail "allowlist mode must be 640"
   [ "$(stat -c '%a' "$var_dir")" = "755" ] || fail "var_dir mode must be 755"
-  [ "$(stat -c '%a' "$var_dir/quarantine")" = "750" ] || fail "quarantine mode must be 750 (setgid cleared)"
+  [ "$(stat -c '%a' "$var_dir/quarantine")" = "2750" ] || fail "quarantine mode must be 2750 (setgid)"
   [ "$(stat -c '%a' "$var_dir/quarantine/abc.json")" = "640" ] || fail "quarantine bundle must be 640"
-  [ "$(stat -c '%a' "$var_dir/released")" = "750" ] || fail "released mode must be 750"
+  [ "$(stat -c '%a' "$var_dir/released")" = "2750" ] || fail "released mode must be 2750 (setgid)"
   [ "$(stat -c '%a' "$var_dir/released/abc.txt")" = "440" ] || fail "released file must be 440"
+  [ "$(stat -c '%a' "$var_dir/state")" = "700" ] || fail "state mode must be 700 (setgid cleared)"
   [ "$(stat -c '%a' "$var_dir/state/cursor")" = "600" ] || fail "state file must be 600"
 
   # Parent ACLs/mode outside mailbox roots must remain untouched.
@@ -151,6 +152,12 @@ test_netns_wrapper() {
   dry_out=$("$NETNS_SH" run --dry-run -- /usr/bin/python3 -m mailbox_intake.poller)
   assert_contains "$dry_out" "ip netns exec mailbox-gmail" "dry-run must target mailbox-gmail netns"
   assert_contains "$dry_out" "setpriv mailbox-poller" "dry-run must drop privs to mailbox-poller"
+
+  local setup_out
+  setup_out=$("$NETNS_SH" setup --dry-run --uplink eth0)
+  assert_contains "$setup_out" "ip netns add mailbox-gmail" "setup must create mailbox-gmail netns"
+  assert_contains "$setup_out" "table ip mailbox_nat" "setup must configure NAT"
+  assert_contains "$setup_out" "table inet mailbox_egress" "setup must install deny-by-default egress table"
 
   # Reject poisoned / non-global IPs.
   local bad_ip
