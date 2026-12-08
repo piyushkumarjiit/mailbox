@@ -16,7 +16,6 @@ MX_GOOGLE_COM = "mx.google.com"
 
 _TRACE_STOP_HEADERS = frozenset({"dkim-signature", "from", "subject", "date", "message-id"})
 _PRECEDENCE_REJECT = frozenset({"bulk", "list", "junk"})
-_BY_HOST_RE = re.compile(r"\bby\s+([^\s;]+)", re.IGNORECASE)
 _GOOGLE_2002_RE = re.compile(r"2002:[0-9a-f:]+", re.IGNORECASE)
 
 
@@ -224,7 +223,9 @@ def _unfold_headers(raw_headers: bytes) -> list[tuple[str, str]]:
             if ":" not in line:
                 raise MailboxError("ERR_AUTH_TRACE_BOUNDARY")
             name, val = line.split(":", 1)
-            headers.append((name.strip(), val.strip()))
+            if not name or any(ord(ch) < 33 or ord(ch) > 126 for ch in name):
+                raise MailboxError("ERR_AUTH_TRACE_BOUNDARY")
+            headers.append((name, val.strip()))
     return headers
 
 
@@ -234,10 +235,15 @@ def _is_google_received(value: str) -> bool:
         uncommented = _strip_rfc5322_comments(value)
     except MailboxError:
         return False
-    match = _BY_HOST_RE.search(uncommented)
-    if not match:
+    pre_semicolon = _split_unquoted(uncommented, ";")[0]
+    tokens = _tokenize_clause(pre_semicolon)
+    if len(tokens) >= 2 and tokens[0].lower() == "by":
+        raw_host = tokens[1]
+    elif len(tokens) >= 4 and tokens[0].lower() == "from" and tokens[2].lower() == "by":
+        raw_host = tokens[3]
+    else:
         return False
-    host = match.group(1).strip("[]").rstrip(".").lower()
+    host = raw_host.strip("[]").rstrip(".").lower()
     return host == MX_GOOGLE_COM or bool(_GOOGLE_2002_RE.fullmatch(host))
 
 

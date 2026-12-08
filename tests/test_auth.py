@@ -125,6 +125,9 @@ def test_from_header_rejections(from_line: str, expected_code: str) -> None:
         "DKIM-Signature: v=1; a=rsa-sha256;\r\n",
         "Received: from external.example by mail.attacker.com;\r\n",
         "Received: from (by mx.google.com) by attacker.com;\r\n",
+        'Received: from "by mx.google.com " by attacker.com;\r\n',
+        "Received: from x-by mx.google.com by attacker.com;\r\n",
+        "Received: from attacker.com; by mx.google.com\r\n",
     ],
 )
 def test_trace_boundary_cuts_before_non_google_or_message_headers(
@@ -201,3 +204,16 @@ def test_triple_pass_rejects_failures_and_misalignment(bad_ar: str) -> None:
 def test_loop_and_auto_responder_rejected(loop_hdr: str) -> None:
     with pytest.raises(MailboxError, match="ERR_AUTH_AUTO_SUBMITTED"):
         authenticate_headers(_make_headers(extra=loop_hdr), ALLOWLIST)
+
+
+@pytest.mark.parametrize(
+    "bad_header",
+    [
+        "From : evil@evil.com\r\n",
+        "Authentication-Results : mx.google.com; dkim=pass\r\n",
+        ": empty-name\r\n",
+    ],
+)
+def test_malformed_header_field_name_rejected(bad_header: str) -> None:
+    with pytest.raises(MailboxError, match="ERR_AUTH_TRACE_BOUNDARY"):
+        authenticate_headers(_make_headers(extra=bad_header), ALLOWLIST)
