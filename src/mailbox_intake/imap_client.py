@@ -33,6 +33,7 @@ MAX_BODY_SECTION_BYTES = 65_536
 MAX_SUBJECT_BYTES = 256
 
 _BODYSTRUCTURE_RE = re.compile(rb"\bBODYSTRUCTURE\b", re.IGNORECASE)
+_BODY_NSTRING_RE = re.compile(rb"BODY\[[^\]]*\](?:<\d+>)?[ \t]+", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -122,9 +123,40 @@ def _extract_literal_payload(data: list[Any]) -> bytes:
     for item in data:
         if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes):
             chunks.append(item[1])
-    if not chunks:
-        raise MailboxError("ERR_IMAP_CONNECT")
-    return b"".join(chunks)
+    if chunks:
+        return b"".join(chunks)
+
+    for item in data:
+        if not isinstance(item, bytes):
+            continue
+        match = _BODY_NSTRING_RE.search(item)
+        if match is None:
+            continue
+        pos = match.end()
+        if item[pos : pos + 1] == b'"':
+            pos += 1
+            buf = bytearray()
+            n = len(item)
+            while pos < n:
+                ch = item[pos]
+                if ch == ord("\\"):
+                    pos += 1
+                    if pos >= n:
+                        raise MailboxError("ERR_IMAP_CONNECT")
+                    buf.append(item[pos])
+                    pos += 1
+                    continue
+                if ch == ord('"'):
+                    return bytes(buf)
+                buf.append(ch)
+                pos += 1
+            raise MailboxError("ERR_IMAP_CONNECT")
+        if item[pos : pos + 3].upper() == b"NIL":
+            after = item[pos + 3 : pos + 4]
+            if not after or after in b" \t\r\n)":
+                return b""
+
+    raise MailboxError("ERR_IMAP_CONNECT")
 
 
 def _reconstruct_fetch_bytes(data: list[Any]) -> bytes:
@@ -145,12 +177,66 @@ def _extract_bodystructure_bytes(data: list[Any]) -> bytes:
     match = _BODYSTRUCTURE_RE.search(raw)
     if match is None:
         raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
-    payload = raw[match.start() :].rstrip()
-    if payload.endswith(b")"):
-        # Strip the outer FETCH response closing parenthesis if unbalanced.
-        if payload.count(b")") > payload.count(b"("):
-            payload = payload[:-1].rstrip()
-    return payload
+    n = len(raw)
+    pos = match.end()
+    while pos < n and raw[pos] in b" \t\r\n":
+        pos += 1
+    if pos >= n or raw[pos] != ord("("):
+        raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
+
+    start = pos
+    depth = 0
+    while pos < n:
+        ch = raw[pos]
+        if ch == ord("("):
+            depth += 1
+            pos += 1
+        elif ch == ord(")"):
+            depth -= 1
+            pos += 1
+            if depth == 0:
+                return raw[start:pos]
+        elif ch == ord('"'):
+            pos += 1
+            while pos < n:
+                qch = raw[pos]
+                if qch == ord("\\"):
+                    pos += 2
+                    continue
+                if qch == ord('"'):
+                    pos += 1
+                    break
+                if qch in (10, 13):
+                    raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
+                pos += 1
+            else:
+                raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
+            if pos > n:
+                raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
+        elif ch == ord("{"):
+            end_brace = raw.find(b"}", pos + 1)
+            if end_brace == -1:
+                raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
+            length_bytes = raw[pos + 1 : end_brace].removesuffix(b"+")
+            if not length_bytes or not length_bytes.isdigit():
+                raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
+            lit_len = int(length_bytes)
+            if lit_len > MAX_BODY_PART_BYTES:
+                raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
+            pos = end_brace + 1
+            if raw[pos : pos + 2] == b"\r\n":
+                pos += 2
+            elif raw[pos : pos + 1] == b"\n":
+                pos += 1
+            else:
+                raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
+            if pos + lit_len > n:
+                raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
+            pos += lit_len
+        else:
+            pos += 1
+
+    raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
 
 
 class BoundedImapClient:
@@ -191,8 +277,16 @@ class BoundedImapClient:
         except (imaplib.IMAP4.error, OSError, ssl.SSLError) as exc:
             raise MailboxError("ERR_IMAP_CONNECT") from exc
 
+    @staticmethod
+    def _close_conn(conn: Any) -> None:
+        try:
+            conn.logout()
+        except Exception:
+            pass
+
     def connect(self, username: str, password: str) -> None:
         """Open TLS IMAP connection and authenticate."""
+        self.close()
         conn = self._call_imap(
             self._imap_factory,
             self._host,
@@ -200,18 +294,20 @@ class BoundedImapClient:
             ssl_context=self._ssl_context,
             timeout=self._timeout,
         )
+        try:
+            status, _ = self._call_imap(conn.login, username, password)
+            if status != "OK":
+                raise MailboxError("ERR_IMAP_CONNECT")
+        except Exception:
+            self._close_conn(conn)
+            raise
         self._conn = conn
-        status, _ = self._call_imap(conn.login, username, password)
-        if status != "OK":
-            raise MailboxError("ERR_IMAP_CONNECT")
 
     def close(self) -> None:
         """Logout and close the IMAP connection if open."""
         if self._conn is not None:
             try:
-                self._conn.logout()
-            except Exception:
-                pass
+                self._close_conn(self._conn)
             finally:
                 self._conn = None
 
@@ -255,7 +351,7 @@ class BoundedImapClient:
     def fetch_headers(self, uid: int) -> bytes:
         """Fetch BODY.PEEK[HEADER] capped at 64 KiB."""
         conn = self._require_conn()
-        query = f"(BODY.PEEK[HEADER]<0.{MAX_HEADER_BYTES}>)"
+        query = f"(BODY.PEEK[HEADER]<0.{MAX_HEADER_BYTES + 1}>)"
         status, data = self._call_imap(conn.uid, "FETCH", str(uid), query)
         if status != "OK" or not data:
             raise MailboxError("ERR_IMAP_CONNECT")

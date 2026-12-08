@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import imaplib
 import quopri
+import re
 
 import pytest
 
@@ -87,14 +88,17 @@ class FakeImap:
             if query == "(BODYSTRUCTURE)":
                 return "OK", self.bodystructures[uid]
             if query.startswith("(BODY.PEEK[HEADER]"):
-                payload = self.headers[uid]
+                payload = self._slice_partial(query, self.headers[uid])
                 return "OK", [
                     (b"1 (UID %d BODY[HEADER]<0> {%d}" % (uid, len(payload)), payload),
                     b")",
                 ]
             if query.startswith("(BODY.PEEK["):
                 section = query.split("[", 1)[1].split("]", 1)[0]
-                payload = self.parts[(uid, section)]
+                raw = self.parts[(uid, section)]
+                if isinstance(raw, list):
+                    return "OK", raw
+                payload = self._slice_partial(query, raw)
                 return "OK", [
                     (
                         b"1 (UID %d BODY[%s]<0> {%d}" % (uid, section.encode(), len(payload)),
@@ -103,6 +107,15 @@ class FakeImap:
                     b")",
                 ]
         raise AssertionError(f"Unexpected IMAP command: {command} {args}")
+
+    @staticmethod
+    def _slice_partial(query: str, payload: bytes) -> bytes:
+        match = re.search(r"<(\d+)\.(\d+)>", query)
+        if match is None:
+            return payload
+        offset = int(match.group(1))
+        count = int(match.group(2))
+        return payload[offset : offset + count]
 
 
 def _make_client(fake: FakeImap) -> BoundedImapClient:
@@ -147,7 +160,7 @@ def test_fetch_authenticated_message_skips_images_html_and_rfc822() -> None:
     assert ("select", "INBOX", True) in fake.calls
     fetch_queries = [c[3] for c in fake.calls if len(c) >= 4 and c[0] == "uid" and c[1] == "FETCH"]
     assert fetch_queries == [
-        "(BODY.PEEK[HEADER]<0.65536>)",
+        "(BODY.PEEK[HEADER]<0.65537>)",
         "(BODYSTRUCTURE)",
         "(BODY.PEEK[1]<0.65536>)",
     ]
@@ -162,7 +175,7 @@ def test_auth_failure_stops_before_bodystructure_or_body_fetch() -> None:
             client.fetch_authenticated_message(10, 101, ALLOWLIST)
 
     fetch_queries = [c[3] for c in fake.calls if len(c) >= 4 and c[0] == "uid" and c[1] == "FETCH"]
-    assert fetch_queries == ["(BODY.PEEK[HEADER]<0.65536>)"]
+    assert fetch_queries == ["(BODY.PEEK[HEADER]<0.65537>)"]
 
 
 def test_header_cap_enforced() -> None:
@@ -227,3 +240,59 @@ def test_timeout_and_connect_errors_map_to_static_codes() -> None:
     with BoundedImapClient(imap_factory=raise_imap_err) as c2:
         with pytest.raises(MailboxError, match="ERR_IMAP_CONNECT"):
             c2.connect("u", "p")
+
+
+def test_bodystructure_trailing_uid_and_quoted_paren() -> None:
+    bs_trailing_uid = b'1 (BODYSTRUCTURE ("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 10 1) UID 42)'
+    bs_quoted_paren = (
+        b'1 (UID 43 BODYSTRUCTURE ("text" "plain" ("name" "foo (.txt") NIL NIL "7bit" 10 1))'
+    )
+    fake = FakeImap(bodystructures={42: [bs_trailing_uid], 43: [bs_quoted_paren]})
+    with _make_client(fake) as client:
+        client.connect("bot@gmail.com", "app-pass")
+        p1 = client.fetch_bodystructure(42)
+        p2 = client.fetch_bodystructure(43)
+
+    assert p1.content_type == "text/plain"
+    assert p1.charset == "utf-8"
+    assert p2.content_type == "text/plain"
+    assert p2.params["name"] == "foo (.txt"
+
+
+def test_fetch_text_part_handles_quoted_and_nil_nstring() -> None:
+    bs = b'1 (UID 50 BODYSTRUCTURE ("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 0 0))'
+    fake = FakeImap(
+        bodystructures={50: [bs]},
+        parts={
+            (50, "1"): [b'1 (UID 50 BODY[1]<0> "")'],
+        },
+    )
+    with _make_client(fake) as client:
+        client.connect("bot@gmail.com", "app-pass")
+        part = client.fetch_bodystructure(50)
+        text_empty, trunc_empty = client.fetch_text_part(50, part)
+
+        fake.parts[(50, "1")] = [b'1 (UID 50 BODY[1]<0> NIL)']
+        text_nil, trunc_nil = client.fetch_text_part(50, part)
+
+        fake.parts[(50, "1")] = [b'1 (UID 50 BODY[1]<0> "hi \\"cap\\"")']
+        text_quoted, trunc_quoted = client.fetch_text_part(50, part)
+
+    assert (text_empty, trunc_empty) == ("", False)
+    assert (text_nil, trunc_nil) == ("", False)
+    assert (text_quoted, trunc_quoted) == ('hi "cap"', False)
+
+
+def test_login_failure_closes_conn_and_leaves_disconnected() -> None:
+    class BadLoginFake(FakeImap):
+        def login(self, user: str, password: str) -> tuple[str, list[bytes]]:
+            self.calls.append(("login", user, "***"))
+            return "NO", [b"Invalid credentials"]
+
+    fake = BadLoginFake()
+    with _make_client(fake) as client:
+        with pytest.raises(MailboxError, match="ERR_IMAP_CONNECT"):
+            client.connect("bot@gmail.com", "bad-pass")
+        assert fake.closed is True
+        with pytest.raises(MailboxError, match="ERR_IMAP_CONNECT"):
+            client.select_inbox()
