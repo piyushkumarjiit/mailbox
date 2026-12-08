@@ -224,3 +224,112 @@ def test_cli_main_success_and_sanitized_errors(
         poller.main(["--etc-dir", str(paths.etc_dir), "--var-lib-dir", str(paths.var_lib_dir)]) == 0
     )
     assert "uidvalidity=100 accepted=2 rejected=1" in capsys.readouterr().out
+
+
+def test_poll_once_rejects_allowlist_and_etc_dir_symlinks(
+    paths: MailboxPaths, tmp_path: Path
+) -> None:
+    real_allow = tmp_path / "real_allow.txt"
+    real_allow.write_text("alice@gmail.com\n", encoding="utf-8")
+    paths.allowlist.unlink()
+    os.symlink(real_allow, paths.allowlist)
+    with pytest.raises(MailboxError, match="ERR_SYMLINK_REJECTED"):
+        poller.poll_once(paths, client=FakeImapClient())
+
+    sym_etc = tmp_path / "sym_etc"
+    os.symlink(paths.etc_dir, sym_etc)
+    with pytest.raises(MailboxError, match="ERR_SYMLINK_REJECTED"):
+        poller.poll_once(
+            MailboxPaths(etc_dir=sym_etc, var_lib_dir=paths.var_lib_dir),
+            client=FakeImapClient(),
+        )
+
+
+def test_poll_once_persists_completed_progress_on_quarantine_write_error(
+    paths: MailboxPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    now = datetime(2026, 12, 7, 15, 30, 0, tzinfo=UTC)
+    client = FakeImapClient(100, {1: _make_msg(1), 2: _make_msg(2)})
+    orig_write = poller._write_quarantine_bundle
+    calls = 0
+
+    def flaky_write(
+        qdir: Path, msg: FetchedMessage, received_utc: str, snapshot: dict[str, int | str]
+    ) -> str:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise MailboxError("ERR_ATOMIC_WRITE")
+        return orig_write(qdir, msg, received_utc, snapshot)
+
+    monkeypatch.setattr(poller, "_write_quarantine_bundle", flaky_write)
+    with pytest.raises(MailboxError, match="ERR_ATOMIC_WRITE"):
+        poller.poll_once(paths, client=client, now=now)
+
+    assert poller.load_cursor(paths.state_dir).last_uid == 1
+    assert poller.load_quotas(paths.state_dir, "2026-12-07").global_count == 1
+    assert len(list(paths.quarantine_dir.glob("*.json"))) == 1
+
+    monkeypatch.setattr(poller, "_write_quarantine_bundle", orig_write)
+    client.fetched_uids.clear()
+    summary = poller.poll_once(paths, client=client, now=now)
+    assert client.fetched_uids == [2]
+    assert summary.accepted == 1
+    assert poller.load_quotas(paths.state_dir, "2026-12-07").global_count == 2
+    assert len(list(paths.quarantine_dir.glob("*.json"))) == 2
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"uidvalidity": True, "last_uid": 0},
+        {"uidvalidity": -1, "last_uid": 0},
+        {"uidvalidity": 100, "last_uid": True},
+        {"uidvalidity": 100, "last_uid": -1},
+    ],
+)
+def test_load_cursor_rejects_invalid_int_fields(
+    paths: MailboxPaths, payload: dict[str, object]
+) -> None:
+    (paths.state_dir / "cursor.json").write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(MailboxError, match="ERR_INTERNAL"):
+        poller.load_cursor(paths.state_dir)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"date": "2026-12-07", "global_count": True, "sender_accepted": {}, "sender_new": {}},
+        {"date": "2026-12-07", "global_count": -1, "sender_accepted": {}, "sender_new": {}},
+        {
+            "date": "2026-12-07",
+            "global_count": 0,
+            "sender_accepted": {"alice@gmail.com": "bad"},
+            "sender_new": {},
+        },
+        {
+            "date": "2026-12-07",
+            "global_count": 0,
+            "sender_accepted": {"alice@gmail.com": True},
+            "sender_new": {},
+        },
+        {
+            "date": "2026-12-07",
+            "global_count": 0,
+            "sender_accepted": {},
+            "sender_new": {"alice@gmail.com": None},
+        },
+        {
+            "date": "2026-12-07",
+            "global_count": 0,
+            "sender_accepted": {},
+            "sender_new": {"alice@gmail.com": -2},
+        },
+    ],
+)
+def test_load_quotas_rejects_invalid_int_fields(
+    paths: MailboxPaths, payload: dict[str, object]
+) -> None:
+    (paths.state_dir / "quotas.json").write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(MailboxError, match="ERR_INTERNAL"):
+        poller.load_quotas(paths.state_dir, "2026-12-07")

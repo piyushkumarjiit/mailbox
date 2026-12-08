@@ -87,19 +87,21 @@ class QuotaState:
             return False
         return is_followup or self.sender_new.get(sender, 0) < MAX_NEW_PER_SENDER_DAY
 
-    def record_accept(self, sender: str, *, is_followup: bool) -> dict[str, int | str]:
-        self.global_count += 1
-        accepted = self.sender_accepted.get(sender, 0) + 1
-        self.sender_accepted[sender] = accepted
-        new_count = self.sender_new.get(sender, 0) + (0 if is_followup else 1)
-        if not is_followup:
-            self.sender_new[sender] = new_count
+    def preview_accept(self, sender: str, *, is_followup: bool) -> dict[str, int | str]:
         return {
             "date": self.date,
-            "global_count": self.global_count,
-            "sender_accepted": accepted,
-            "sender_new": new_count,
+            "global_count": self.global_count + 1,
+            "sender_accepted": self.sender_accepted.get(sender, 0) + 1,
+            "sender_new": self.sender_new.get(sender, 0) + (0 if is_followup else 1),
         }
+
+    def record_accept(self, sender: str, *, is_followup: bool) -> dict[str, int | str]:
+        snapshot = self.preview_accept(sender, is_followup=is_followup)
+        self.global_count = int(snapshot["global_count"])
+        self.sender_accepted[sender] = int(snapshot["sender_accepted"])
+        if not is_followup:
+            self.sender_new[sender] = int(snapshot["sender_new"])
+        return snapshot
 
 
 @dataclass(frozen=True)
@@ -156,19 +158,21 @@ def _write_json_file(state_dir: Path, name: str, payload: dict[str, object]) -> 
     atomic_write_text(safe_join(state_dir, name), json.dumps(payload, indent=2) + "\n")
 
 
+def _require_nonneg_int(val: object) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise MailboxError("ERR_INTERNAL")
+    return val
+
+
 def load_cursor(state_dir: Path) -> CursorState:
     """Load cursor.json from state_dir or return a fresh CursorState."""
     data = _read_json_file(safe_join(state_dir, "cursor.json"))
     if data is None:
         return CursorState()
-    uidv, last_uid = data.get("uidvalidity"), data.get("last_uid", 0)
+    raw_uidv = data.get("uidvalidity")
+    uidv = None if raw_uidv is None else _require_nonneg_int(raw_uidv)
+    last_uid = _require_nonneg_int(data.get("last_uid", 0))
     seen, rejected = data.get("seen_hashes", []), data.get("rejected", [])
-    if (
-        (uidv is not None and not isinstance(uidv, int))
-        or not isinstance(last_uid, int)
-        or last_uid < 0
-    ):
-        raise MailboxError("ERR_INTERNAL")
     if not isinstance(seen, list) or not all(isinstance(x, str) for x in seen):
         raise MailboxError("ERR_INTERNAL")
     if not isinstance(rejected, list) or not all(isinstance(x, dict) for x in rejected):
@@ -197,20 +201,18 @@ def load_quotas(state_dir: Path, today: str) -> QuotaState:
     data = _read_json_file(safe_join(state_dir, "quotas.json"))
     if data is None:
         return QuotaState(date=today)
-    date_val, global_count = data.get("date"), data.get("global_count", 0)
+    date_val = data.get("date")
+    if not isinstance(date_val, str):
+        raise MailboxError("ERR_INTERNAL")
+    global_count = _require_nonneg_int(data.get("global_count", 0))
     sa, sn = data.get("sender_accepted", {}), data.get("sender_new", {})
-    if (
-        not isinstance(date_val, str)
-        or not isinstance(global_count, int)
-        or not isinstance(sa, dict)
-        or not isinstance(sn, dict)
-    ):
+    if not isinstance(sa, dict) or not isinstance(sn, dict):
         raise MailboxError("ERR_INTERNAL")
     state = QuotaState(
         date_val,
         global_count,
-        {str(k): int(v) for k, v in sa.items()},
-        {str(k): int(v) for k, v in sn.items()},
+        {k: _require_nonneg_int(v) for k, v in sa.items()},
+        {k: _require_nonneg_int(v) for k, v in sn.items()},
     )
     state.roll_date(today)
     return state
@@ -283,43 +285,42 @@ def _run_with_client(
     accepted = rejected = dedup_skipped = deferred = 0
     quarantine_ids: list[str] = []
 
-    for uid in client.search_uids_since(cursor.last_uid + 1):
-        if uid <= cursor.last_uid:
-            continue
-        try:
-            msg = client.fetch_authenticated_message(uid, uidvalidity, allowlist)
-        except MailboxError as exc:
-            if exc.code in _TRANSIENT_ERRORS:
-                save_cursor(paths.state_dir, cursor)
-                save_quotas(paths.state_dir, quotas)
-                raise
-            cursor.record_rejection(uidvalidity, uid, exc.code)
+    try:
+        for uid in client.search_uids_since(cursor.last_uid + 1):
+            if uid <= cursor.last_uid:
+                continue
+            try:
+                msg = client.fetch_authenticated_message(uid, uidvalidity, allowlist)
+            except MailboxError as exc:
+                if exc.code in _TRANSIENT_ERRORS:
+                    raise
+                cursor.record_rejection(uidvalidity, uid, exc.code)
+                cursor.last_uid = uid
+                rejected += 1
+                continue
+
+            dkey = _dedup_key(msg)
+            if dkey in cursor.seen_hashes:
+                cursor.last_uid = uid
+                dedup_skipped += 1
+                continue
+
+            sender = msg.auth.authenticated_from
+            followup = _is_followup(msg)
+            if not quotas.can_accept(sender, is_followup=followup):
+                deferred += 1
+                break
+
+            snapshot = quotas.preview_accept(sender, is_followup=followup)
+            qid = _write_quarantine_bundle(paths.quarantine_dir, msg, received_utc, snapshot)
+            quotas.record_accept(sender, is_followup=followup)
+            quarantine_ids.append(qid)
+            cursor.record_seen(dkey)
             cursor.last_uid = uid
-            rejected += 1
-            continue
-
-        dkey = _dedup_key(msg)
-        if dkey in cursor.seen_hashes:
-            cursor.last_uid = uid
-            dedup_skipped += 1
-            continue
-
-        sender = msg.auth.authenticated_from
-        followup = _is_followup(msg)
-        if not quotas.can_accept(sender, is_followup=followup):
-            deferred += 1
-            break
-
-        snapshot = quotas.record_accept(sender, is_followup=followup)
-        quarantine_ids.append(
-            _write_quarantine_bundle(paths.quarantine_dir, msg, received_utc, snapshot)
-        )
-        cursor.record_seen(dkey)
-        cursor.last_uid = uid
-        accepted += 1
-
-    save_quotas(paths.state_dir, quotas)
-    save_cursor(paths.state_dir, cursor)
+            accepted += 1
+    finally:
+        save_quotas(paths.state_dir, quotas)
+        save_cursor(paths.state_dir, cursor)
     return PollSummary(
         uidvalidity=uidvalidity,
         accepted=accepted,
@@ -339,10 +340,10 @@ def poll_once(
     """Run one bounded poll cycle and drop accepted bundles into quarantine/."""
     resolved_paths = paths or MailboxPaths()
     utc_now = (now or datetime.now(UTC)).astimezone(UTC)
-    allowlist = load_allowlist(resolved_paths.allowlist)
+    allowlist = load_allowlist(safe_join(resolved_paths.etc_dir, "allowlist.txt"))
     if client is not None:
         return _run_with_client(client, resolved_paths, allowlist, utc_now)
-    cfg = load_mail_env(resolved_paths.mail_env)
+    cfg = load_mail_env(safe_join(resolved_paths.etc_dir, "mail.env"))
     with BoundedImapClient(host=cfg.imap_host) as owned_client:
         owned_client.connect(cfg.user, cfg.password)
         return _run_with_client(owned_client, resolved_paths, allowlist, utc_now)
