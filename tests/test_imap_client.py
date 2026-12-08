@@ -243,7 +243,9 @@ def test_timeout_and_connect_errors_map_to_static_codes() -> None:
 
 
 def test_bodystructure_trailing_uid_and_quoted_paren() -> None:
-    bs_trailing_uid = b'1 (BODYSTRUCTURE ("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 10 1) UID 42)'
+    bs_trailing_uid = (
+        b'1 (BODYSTRUCTURE ("text" "plain" ("charset" "utf-8") NIL NIL "7bit" 10 1) UID 42)'
+    )
     bs_quoted_paren = (
         b'1 (UID 43 BODYSTRUCTURE ("text" "plain" ("name" "foo (.txt") NIL NIL "7bit" 10 1))'
     )
@@ -272,7 +274,7 @@ def test_fetch_text_part_handles_quoted_and_nil_nstring() -> None:
         part = client.fetch_bodystructure(50)
         text_empty, trunc_empty = client.fetch_text_part(50, part)
 
-        fake.parts[(50, "1")] = [b'1 (UID 50 BODY[1]<0> NIL)']
+        fake.parts[(50, "1")] = [b"1 (UID 50 BODY[1]<0> NIL)"]
         text_nil, trunc_nil = client.fetch_text_part(50, part)
 
         fake.parts[(50, "1")] = [b'1 (UID 50 BODY[1]<0> "hi \\"cap\\"")']
