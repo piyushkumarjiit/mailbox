@@ -90,7 +90,9 @@ verify_entry() {
     esac
   done <<<"$acl_out"
 
-  [ "$saw_group" -eq 1 ] && [ "$saw_other" -eq 1 ] || die "incomplete ACL output for $path"
+  if [ "$saw_group" -ne 1 ] || [ "$saw_other" -ne 1 ]; then
+    die "incomplete ACL output for $path"
+  fi
 }
 
 apply_entry() {
