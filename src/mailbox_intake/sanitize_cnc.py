@@ -12,7 +12,7 @@ END_BODY_MARKER = "--- END UNTRUSTED EMAIL BODY ---"
 AUTH_VERDICT_PASS = "PASS (DMARC+DKIM+SPF)"
 
 _LINE_START_STATUS_RE = re.compile(
-    r"^(?P<prefix>\s*[-*>#]*\s*)"
+    r"^(?P<prefix>[\s\-*>#]*)"
     r"(?P<verb>working|done|blocked|needs-decision|resolved|paused|failed|captain-held|note|check)"
     r"\b(?=(?:\s*\[[^\]]*\])*\s*:)",
     re.IGNORECASE,
@@ -109,13 +109,14 @@ def _neutralize_line(line: str) -> tuple[str, int]:
         count += 1
         return f"[DEFANGED:TAG_{match.group('tag').upper()}]"
 
-    line = _LINE_START_STATUS_RE.sub(_replace_status, line, count=1)
     line = _LINE_START_SLASH_RE.sub(_replace_slash, line, count=1)
     line = _PROMPT_TAG_RE.sub(_replace_tag, line)
 
     for pattern, replacement in _INLINE_CNC_RULES:
         line, n = pattern.subn(replacement, line)
         count += n
+
+    line = _LINE_START_STATUS_RE.sub(_replace_status, line, count=1)
 
     return line, count
 
@@ -176,9 +177,10 @@ def render_released_document(
     safe_verdict = _require_single_line_ascii(auth_verdict, "ERR_SANITIZE_HEADER_MISSING")
     if hidden_chars_stripped < 0 or cnc_result.cnc_tokens_neutralized < 0:
         raise MailboxError("ERR_SANITIZE_HEADER_MISSING")
-    if find_cnc_patterns(safe_from):
+    if find_cnc_patterns(safe_from) or find_cnc_patterns(safe_verdict):
         raise MailboxError("ERR_SANITIZE_CNC_LEAK")
 
+    _require_strict_ascii_text(cnc_result.quoted_body)
     body_sha256 = hashlib.sha256(cnc_result.quoted_body.encode("ascii")).hexdigest()
     header_lines = [
         f"MAILBOX-ID: {safe_id}",
