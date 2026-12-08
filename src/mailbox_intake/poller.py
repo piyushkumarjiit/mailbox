@@ -169,8 +169,8 @@ def _write_json_file(state_dir: Path, name: str, payload: dict[str, object]) -> 
     atomic_write_text(safe_join(state_dir, name), json.dumps(payload, indent=2) + "\n")
 
 
-def _require_nonneg_int(val: object) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+def _require_int(val: object, *, min_value: int = 0) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < min_value:
         raise MailboxError("ERR_INTERNAL")
     return val
 
@@ -181,8 +181,8 @@ def load_cursor(state_dir: Path) -> CursorState:
     if data is None:
         return CursorState()
     raw_uidv = data.get("uidvalidity")
-    uidv = None if raw_uidv is None else _require_nonneg_int(raw_uidv)
-    last_uid = _require_nonneg_int(data.get("last_uid", 0))
+    uidv = None if raw_uidv is None else _require_int(raw_uidv)
+    last_uid = _require_int(data.get("last_uid", 0))
     seen, rejected = data.get("seen_hashes", []), data.get("rejected", [])
     deferred_raw = data.get("deferred_uids", [])
     if not isinstance(seen, list) or not all(isinstance(x, str) for x in seen):
@@ -191,7 +191,7 @@ def load_cursor(state_dir: Path) -> CursorState:
         raise MailboxError("ERR_INTERNAL")
     if not isinstance(deferred_raw, list):
         raise MailboxError("ERR_INTERNAL")
-    deferred_uids = sorted({_require_nonneg_int(x) for x in deferred_raw})
+    deferred_uids = sorted({_require_int(x, min_value=1) for x in deferred_raw})
     return CursorState(
         uidv,
         last_uid,
@@ -224,15 +224,15 @@ def load_quotas(state_dir: Path, today: str) -> QuotaState:
     date_val = data.get("date")
     if not isinstance(date_val, str):
         raise MailboxError("ERR_INTERNAL")
-    global_count = _require_nonneg_int(data.get("global_count", 0))
+    global_count = _require_int(data.get("global_count", 0))
     sa, sn = data.get("sender_accepted", {}), data.get("sender_new", {})
     if not isinstance(sa, dict) or not isinstance(sn, dict):
         raise MailboxError("ERR_INTERNAL")
     state = QuotaState(
         date_val,
         global_count,
-        {k: _require_nonneg_int(v) for k, v in sa.items()},
-        {k: _require_nonneg_int(v) for k, v in sn.items()},
+        {k: _require_int(v) for k, v in sa.items()},
+        {k: _require_int(v) for k, v in sn.items()},
     )
     state.roll_date(today)
     return state
@@ -306,13 +306,17 @@ def _run_with_client(
     accepted = rejected = dedup_skipped = deferred = 0
     quarantine_ids: list[str] = []
 
-    deferred_set = set(cursor.deferred_uids)
-    new_uids = [
-        uid
-        for uid in client.search_uids_since(cursor.last_uid + 1)
-        if uid > cursor.last_uid and uid not in deferred_set
-    ]
-    uids_to_process = sorted(deferred_set) + new_uids
+    search_min = (
+        min(cursor.deferred_uids[0], cursor.last_uid + 1)
+        if cursor.deferred_uids
+        else cursor.last_uid + 1
+    )
+    live_uids = client.search_uids_since(search_min)
+    live_set = set(live_uids)
+    cursor.deferred_uids = [uid for uid in cursor.deferred_uids if uid in live_set]
+    active_deferred = set(cursor.deferred_uids)
+    new_uids = [uid for uid in live_uids if uid > cursor.last_uid and uid not in active_deferred]
+    uids_to_process = list(cursor.deferred_uids) + new_uids
 
     try:
         for uid in uids_to_process:

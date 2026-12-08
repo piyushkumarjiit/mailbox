@@ -341,6 +341,7 @@ def test_poll_once_persists_completed_progress_on_quarantine_write_error(
         {"uidvalidity": 100, "last_uid": 0, "deferred_uids": "bad"},
         {"uidvalidity": 100, "last_uid": 0, "deferred_uids": [True]},
         {"uidvalidity": 100, "last_uid": 0, "deferred_uids": [-1]},
+        {"uidvalidity": 100, "last_uid": 0, "deferred_uids": [0]},
     ],
 )
 def test_load_cursor_rejects_invalid_int_fields(
@@ -388,3 +389,22 @@ def test_load_quotas_rejects_invalid_int_fields(
     (paths.state_dir / "quotas.json").write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(MailboxError, match="ERR_INTERNAL"):
         poller.load_quotas(paths.state_dir, "2026-12-07")
+
+
+def test_expunged_deferred_uid_is_pruned_and_does_not_wedge_poller(paths: MailboxPaths) -> None:
+    msgs = {uid: _make_msg(uid, sender="alice@gmail.com") for uid in range(1, 7)}
+    client = FakeImapClient(messages=msgs)
+    day1 = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+
+    s1 = poller.poll_once(paths, client=client, now=day1)
+    assert (s1.accepted, s1.deferred) == (5, 1)
+    assert poller.load_cursor(paths.state_dir).deferred_uids == [6]
+
+    del client.messages[6]
+    client.messages[7] = _make_msg(7, sender="bob@gmail.com")
+    client.fetched_uids.clear()
+
+    s2 = poller.poll_once(paths, client=client, now=day1)
+    assert s2.accepted == 1
+    assert client.fetched_uids == [7]
+    assert poller.load_cursor(paths.state_dir).deferred_uids == []
