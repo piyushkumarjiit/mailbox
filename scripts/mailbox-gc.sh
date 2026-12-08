@@ -42,7 +42,9 @@ cmd_gc() {
   local sub
   for sub in released rejected archive; do
     local dir="$VAR_LIB_DIR/$sub"
-    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+    if [ ! -d "$dir" ] || [ -L "$dir" ]; then
+      continue
+    fi
     while IFS= read -r -d '' f; do
       run_rm "$f"
     done < <(find "$dir" -maxdepth 1 -type f -mtime +"$RETENTION_DAYS" -print0 2>/dev/null)
