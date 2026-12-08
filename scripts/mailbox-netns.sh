@@ -2,7 +2,8 @@
 # mailbox-netns.sh - Gmail-only ip netns + nftables + private /etc/hosts wrapper
 # for mailbox-poller. Resolves imap.gmail.com on the host, permits only those
 # global IPs on TCP 993, blocks DNS/loopback/RFC1918/link-local, drops privs
-# via setpriv, and flushes the nftables ruleset on exit.
+# via setpriv, and on exit flushes the allowed-IP sets (leaving the
+# deny-by-default table in place) and removes the private hosts file.
 
 set -euo pipefail
 
