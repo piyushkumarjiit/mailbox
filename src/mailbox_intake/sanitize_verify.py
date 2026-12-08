@@ -80,7 +80,7 @@ def verify_staged_bytes(raw: bytes, *, expected_id: str) -> None:
         if ": " not in hline:
             raise MailboxError("ERR_SANITIZE_HEADER_MISSING")
         key, val = hline.split(": ", 1)
-        if key in headers or not val:
+        if key not in REQUIRED_HEADERS or key in headers or not val:
             raise MailboxError("ERR_SANITIZE_HEADER_MISSING")
         headers[key] = val
 
@@ -140,13 +140,24 @@ def _publish_staging_file(staging_path: Path, released_path: Path, raw: bytes) -
         staging_path.unlink(missing_ok=True)
 
 
+def _safe_unlink(path: Path | None) -> None:
+    """Best-effort unlink of a regular file; ignore missing files or directories."""
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def verify_and_publish(msg_id: str, *, paths: MailboxPaths | None = None) -> VerifyResult:
     """Run Pass 4 on staging/<id>.txt; publish to released/ (0440) or reject."""
     active_paths = paths or MailboxPaths()
     safe_id = validate_message_id(msg_id)
-    staging_path = safe_join(active_paths.staging_dir, f"{safe_id}.txt")
+    staging_path: Path | None = None
 
     try:
+        staging_path = safe_join(active_paths.staging_dir, f"{safe_id}.txt")
         assert_no_symlink_or_hardlink(staging_path)
         raw = staging_path.read_bytes()
         verify_staged_bytes(raw, expected_id=safe_id)
@@ -154,11 +165,11 @@ def verify_and_publish(msg_id: str, *, paths: MailboxPaths | None = None) -> Ver
         _publish_staging_file(staging_path, released_path, raw)
         return VerifyResult(mailbox_id=safe_id, released=True, path=released_path)
     except MailboxError as exc:
-        staging_path.unlink(missing_ok=True)
+        _safe_unlink(staging_path)
         rejected_path = write_rejection(safe_id, exc.code, paths=active_paths)
         return VerifyResult(mailbox_id=safe_id, released=False, path=rejected_path, error=exc.code)
     except OSError:
-        staging_path.unlink(missing_ok=True)
+        _safe_unlink(staging_path)
         rejected_path = write_rejection(safe_id, "ERR_ATOMIC_WRITE", paths=active_paths)
         return VerifyResult(
             mailbox_id=safe_id,
