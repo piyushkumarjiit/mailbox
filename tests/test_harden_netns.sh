@@ -113,6 +113,21 @@ test_harden_and_verify() {
 
   "$HARDEN_SH" verify --etc-dir "$etc_dir" --var-lib-dir "$var_dir" --no-chown \
     || fail "verify should pass again once violations are removed"
+
+  # Trailing slashes must not bypass mail.env 0600 or root symlink checks.
+  chmod 0644 "$etc_dir/mail.env"
+  "$HARDEN_SH" harden --etc-dir "$etc_dir/" --var-lib-dir "$var_dir/" --no-chown \
+    || fail "harden with trailing slashes should succeed"
+  [ "$(stat -c '%a' "$etc_dir/mail.env")" = "600" ] \
+    || fail "mail.env mode must be 600 even with trailing slash"
+  "$HARDEN_SH" verify --etc-dir "$etc_dir" --var-lib-dir "$var_dir" --no-chown \
+    || fail "verify without trailing slash must pass after trailing-slash harden"
+
+  ln -s "$etc_dir" "$TMP_ROOT/etc-link"
+  if "$HARDEN_SH" verify --etc-dir "$TMP_ROOT/etc-link/" --var-lib-dir "$var_dir/" --no-chown 2>/dev/null; then
+    fail "verify must reject symlinked etc-dir even with trailing slash"
+  fi
+  rm -f "$TMP_ROOT/etc-link"
 }
 
 test_netns_wrapper() {

@@ -161,6 +161,8 @@ run_wrapped() {
     fi
   }
   trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
   printf '%s\n' "$ruleset" | ip netns exec "$NETNS_NAME" nft -f -
 

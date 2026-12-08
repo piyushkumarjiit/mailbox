@@ -177,6 +177,14 @@ sanitizer-state|600|mailbox-sanitizer:mailbox-sanitizer
 EOF
 }
 
+strip_trailing_slashes() {
+  local p=$1
+  while [ "${#p}" -gt 1 ] && [ "${p%/}" != "$p" ]; do
+    p=${p%/}
+  done
+  printf '%s' "$p"
+}
+
 main() {
   local cmd=${1:-}
   case "$cmd" in
@@ -214,6 +222,11 @@ main() {
         ;;
     esac
   done
+
+  [ -n "$ETC_DIR" ] || die "--etc-dir must not be empty"
+  [ -n "$VAR_LIB_DIR" ] || die "--var-lib-dir must not be empty"
+  ETC_DIR=$(strip_trailing_slashes "$ETC_DIR")
+  VAR_LIB_DIR=$(strip_trailing_slashes "$VAR_LIB_DIR")
 
   require_tools
   if [ "$cmd" = "harden" ]; then
