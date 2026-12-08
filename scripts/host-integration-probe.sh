@@ -36,6 +36,18 @@ fi
 
 [ "$(id -u)" -eq 0 ] || fail "must run as root for cross-user probes"
 
+for u in agentic mailbox-sanitizer; do
+  id -u "$u" >/dev/null 2>&1 || fail "missing prerequisite user: $u"
+done
+[ -e "$ETC_DIR/mail.env" ] || fail "missing prerequisite file: $ETC_DIR/mail.env"
+[ -d "$VAR_LIB_DIR/quarantine" ] || fail "missing prerequisite directory: $VAR_LIB_DIR/quarantine"
+[ -d "$VAR_LIB_DIR/released" ] || fail "missing prerequisite directory: $VAR_LIB_DIR/released"
+"$SCRIPT_DIR/mailbox-netns.sh" run -- python3 -c "pass" >/dev/null || \
+  fail "prerequisite failed: mailbox-netns.sh run"
+systemd-run --wait --pipe --property=User=mailbox-sanitizer --property=PrivateNetwork=yes \
+  python3 -c "pass" >/dev/null || \
+  fail "prerequisite failed: systemd-run as mailbox-sanitizer"
+
 # 1. Secret & quarantine isolation for agentic and mailbox-sanitizer
 for u in agentic mailbox-sanitizer; do
   if su -s /bin/sh "$u" -c "cat '$ETC_DIR/mail.env' >/dev/null 2>&1"; then

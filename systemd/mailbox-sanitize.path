@@ -1,8 +1,8 @@
 [Unit]
-Description=Trigger Mailbox Sanitizer when quarantine is non-empty
+Description=Trigger Mailbox Sanitizer when quarantine changes
 
 [Path]
-DirectoryNotEmpty=/var/lib/mailbox/quarantine
+PathChanged=/var/lib/mailbox/quarantine
 Unit=mailbox-sanitize.service
 
 [Install]

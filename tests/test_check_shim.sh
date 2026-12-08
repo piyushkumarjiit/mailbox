@@ -16,28 +16,57 @@ assert_eq() {
   fi
 }
 
-assert_contains() {
-  local file=$1 pattern=$2 msg=$3
-  if ! grep -qF "$pattern" "$file"; then
-    printf 'FAIL: %s (missing %q in %s)\n' "$msg" "$pattern" "$file" >&2
-    exit 1
-  fi
+# 1. Static validation of all 5 systemd units via structured INI parsing
+python3 - "$ROOT_DIR/systemd" <<'PY'
+import configparser
+import pathlib
+import sys
+
+systemd_dir = pathlib.Path(sys.argv[1])
+expected = {
+    "mailbox-poll.service": [
+        ("Service", "NoNewPrivileges", "yes"),
+        ("Service", "ProtectSystem", "strict"),
+    ],
+    "mailbox-poll.timer": [
+        ("Timer", "OnUnitActiveSec", "120s"),
+    ],
+    "mailbox-sanitize.service": [
+        ("Service", "User", "mailbox-sanitizer"),
+        ("Service", "PrivateNetwork", "yes"),
+        ("Service", "ProtectSystem", "strict"),
+    ],
+    "mailbox-sanitize.path": [
+        ("Path", "PathChanged", "/var/lib/mailbox/quarantine"),
+        ("Path", "Unit", "mailbox-sanitize.service"),
+    ],
+    "mailbox-sanitize.timer": [
+        ("Timer", "OnUnitActiveSec", "60s"),
+    ],
 }
 
-# 1. Static validation of all 5 systemd units
-for u in mailbox-poll.service mailbox-poll.timer mailbox-sanitize.service mailbox-sanitize.path mailbox-sanitize.timer; do
-  [ -f "$ROOT_DIR/systemd/$u" ] || { printf 'FAIL: missing systemd/%s\n' "$u" >&2; exit 1; }
-done
-
-assert_contains "$ROOT_DIR/systemd/mailbox-poll.service" "NoNewPrivileges=yes" "poll NoNewPrivileges"
-assert_contains "$ROOT_DIR/systemd/mailbox-poll.service" "ProtectSystem=strict" "poll ProtectSystem"
-assert_contains "$ROOT_DIR/systemd/mailbox-poll.service" "mailbox-netns.sh run" "poll netns wrapper"
-assert_contains "$ROOT_DIR/systemd/mailbox-poll.timer" "OnUnitActiveSec=120s" "poll timer 120s"
-assert_contains "$ROOT_DIR/systemd/mailbox-sanitize.service" "User=mailbox-sanitizer" "sanitize user"
-assert_contains "$ROOT_DIR/systemd/mailbox-sanitize.service" "PrivateNetwork=yes" "sanitize PrivateNetwork"
-assert_contains "$ROOT_DIR/systemd/mailbox-sanitize.service" "ProtectSystem=strict" "sanitize ProtectSystem"
-assert_contains "$ROOT_DIR/systemd/mailbox-sanitize.path" "DirectoryNotEmpty=/var/lib/mailbox/quarantine" "sanitize path"
-assert_contains "$ROOT_DIR/systemd/mailbox-sanitize.timer" "OnUnitActiveSec=60s" "sanitize timer 60s"
+for unit_name, checks in expected.items():
+    unit_path = systemd_dir / unit_name
+    if not unit_path.is_file():
+        raise SystemExit(f"FAIL: missing systemd/{unit_name}")
+    parser = configparser.ConfigParser(interpolation=None, strict=False)
+    parser.optionxform = str
+    parser.read(unit_path, encoding="utf-8")
+    for section, key, want in checks:
+        if not parser.has_section(section):
+            raise SystemExit(f"FAIL: {unit_name} missing [{section}]")
+        got = parser.get(section, key, fallback=None)
+        if got != want:
+            raise SystemExit(
+                f"FAIL: {unit_name} [{section}] {key} expected={want!r} actual={got!r}"
+            )
+    if unit_name == "mailbox-poll.service":
+        exec_start = parser.get("Service", "ExecStart", fallback="")
+        if "mailbox-netns.sh run" not in exec_start:
+            raise SystemExit(
+                f"FAIL: {unit_name} [Service] ExecStart missing mailbox-netns.sh run: {exec_start!r}"
+            )
+PY
 
 # 2. firstmate-mailbox-check.sh: filename-only, zero content reads, strict hex filter
 REL="$TMP/released"

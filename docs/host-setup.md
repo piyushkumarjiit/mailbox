@@ -13,7 +13,7 @@ sudo usermod -aG mailbox-readers "$USER"
 ```bash
 sudo mkdir -p /opt/mailbox
 sudo cp -a src scripts systemd /opt/mailbox/
-sudo /opt/mailbox/scripts/mailbox-harden.sh apply
+sudo /opt/mailbox/scripts/mailbox-harden.sh harden
 ```
 
 ## 3. Configure Gmail and secrets
