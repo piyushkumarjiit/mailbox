@@ -43,7 +43,7 @@ class MailConfig:
 
 @dataclass
 class CursorState:
-    """Persisted UIDVALIDITY, highest processed UID, seen hashes, and rejections."""
+    """Persisted UIDVALIDITY, highest processed UID, seen hashes, rejections, and deferred UIDs."""
 
     uidvalidity: int | None = None
     last_uid: int = 0
