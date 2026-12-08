@@ -7,7 +7,7 @@ import stat
 from dataclasses import dataclass
 from pathlib import Path
 
-from mailbox.errors import MailboxError
+from mailbox_intake.errors import MailboxError
 
 ETC_DIR = Path("/etc/mailbox")
 VAR_LIB_DIR = Path("/var/lib/mailbox")

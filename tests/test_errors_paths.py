@@ -6,9 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from mailbox import __version__
-from mailbox.errors import STATIC_ERROR_CODES, MailboxError, sanitize_error
-from mailbox.paths import (
+from mailbox_intake import __version__
+from mailbox_intake.errors import STATIC_ERROR_CODES, MailboxError, sanitize_error
+from mailbox_intake.paths import (
     ETC_DIR,
     SECRET_ROOTS,
     VAR_LIB_DIR,

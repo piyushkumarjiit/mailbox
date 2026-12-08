@@ -10,7 +10,7 @@ format:
 
 lint:
 	$(RUFF) check src tests
-	$(PYTHON) -m py_compile src/mailbox/*.py
+	$(PYTHON) -m py_compile src/mailbox_intake/*.py
 	@sh_files=""; \
 	for f in scripts/*.sh tests/*.sh; do [ -e "$$f" ] && sh_files="$$sh_files $$f"; done; \
 	if [ -n "$$sh_files" ]; then $(SHELLCHECK) $$sh_files; fi

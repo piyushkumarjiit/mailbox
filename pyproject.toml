@@ -21,7 +21,7 @@ src = ["src", "tests"]
 select = ["E", "F", "I", "W", "B", "UP"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["mailbox"]
+known-first-party = ["mailbox_intake"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
