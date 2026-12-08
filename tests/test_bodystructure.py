@@ -147,12 +147,27 @@ def test_sexpr_depth_bomb_no_recursion_error() -> None:
         b'("MIXED")',
         b"(\x01BAD)",
         b"(" + b"A" * (MAX_INPUT_BYTES + 1) + b")",
+        b"({" + b"9" * 5000 + b"}\r\n)",
+        b"(" + b"9" * 5000 + b")",
+        b" " * (MAX_INPUT_BYTES + 1000) + b'("TEXT" "PLAIN" NIL NIL NIL "7BIT" 10 1)',
+        " " * (MAX_INPUT_BYTES + 1000) + '("TEXT" "PLAIN" NIL NIL NIL "7BIT" 10 1)',
     ],
 )
-def test_malformed_inputs_fail_closed(bad_input: bytes) -> None:
+def test_malformed_inputs_fail_closed(bad_input: bytes | str) -> None:
     with pytest.raises(MailboxError) as exc_info:
         parse_bodystructure(bad_input)
     assert exc_info.value.code in STATIC_ERROR_CODES
+
+
+def test_parse_sexpr_rejects_huge_digits_and_oversized_str() -> None:
+    for bad in (
+        b"(" + b"9" * 5000 + b")",
+        b"({" + b"9" * 5000 + b"}\r\n)",
+        " " * (MAX_INPUT_BYTES + 1),
+    ):
+        with pytest.raises(MailboxError) as exc_info:
+            parse_sexpr(bad)
+        assert exc_info.value.code == "ERR_BODYSTRUCTURE_PARSE"
 
 
 def test_deterministic_fuzz_corpus_never_crashes() -> None:

@@ -12,6 +12,7 @@ MAX_PARTS = 50
 MAX_INPUT_BYTES = 262_144
 MAX_LITERAL_BYTES = 65_536
 MAX_TOKENS = 10_000
+_MAX_INT_DIGITS = 20
 
 _WHITESPACE = frozenset(b" \t\r\n")
 _DELIMITERS = frozenset(b' \t\r\n()"{}')
@@ -73,6 +74,30 @@ def _decode_bytes(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def _parse_uint(raw: bytes) -> int:
+    if len(raw) > _MAX_INT_DIGITS:
+        raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise MailboxError("ERR_BODYSTRUCTURE_PARSE") from exc
+
+
+def _to_bounded_bytes(raw: bytes | str) -> bytes:
+    if isinstance(raw, str):
+        if not raw or len(raw) > MAX_INPUT_BYTES:
+            raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
+        data = raw.encode("utf-8")
+    elif isinstance(raw, bytes):
+        data = raw
+    else:
+        raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
+
+    if not data or len(data) > MAX_INPUT_BYTES:
+        raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
+    return data
+
+
 def _read_quoted(data: bytes, pos: int) -> tuple[str, int]:
     pos += 1
     buf = bytearray()
@@ -102,7 +127,7 @@ def _read_literal(data: bytes, pos: int) -> tuple[str, int]:
     length_bytes = data[pos + 1 : end_brace].removesuffix(b"+")
     if not length_bytes or not length_bytes.isdigit():
         raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
-    lit_len = int(length_bytes)
+    lit_len = _parse_uint(length_bytes)
     if lit_len > MAX_LITERAL_BYTES:
         raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
     pos = end_brace + 1
@@ -165,7 +190,7 @@ def _tokenize_and_build(data: bytes, *, max_sexpr_depth: int, max_tokens: int) -
             if not atom:
                 raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
             val = (
-                int(atom)
+                _parse_uint(atom)
                 if atom.isdigit()
                 else (None if atom.upper() == b"NIL" else _decode_bytes(atom))
             )
@@ -183,16 +208,7 @@ def parse_sexpr(
     max_tokens: int = MAX_TOKENS,
 ) -> SExpr:
     """Parse a single bounded RFC 3501 S-expression without regex or recursion."""
-    if isinstance(raw, str):
-        data = raw.encode("utf-8")
-    elif isinstance(raw, bytes):
-        data = raw
-    else:
-        raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
-
-    if not data or len(data) > MAX_INPUT_BYTES:
-        raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
-
+    data = _to_bounded_bytes(raw)
     return _tokenize_and_build(data, max_sexpr_depth=max_sexpr_depth, max_tokens=max_tokens)
 
 
@@ -354,13 +370,7 @@ def parse_bodystructure(
     if max_depth < 1 or max_parts < 1:
         raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
 
-    if isinstance(raw, str):
-        data = _strip_bodystructure_prefix(raw.encode("utf-8"))
-    elif isinstance(raw, bytes):
-        data = _strip_bodystructure_prefix(raw)
-    else:
-        raise MailboxError("ERR_BODYSTRUCTURE_PARSE")
-
+    data = _strip_bodystructure_prefix(_to_bounded_bytes(raw))
     sexpr = parse_sexpr(data, max_sexpr_depth=max_depth * 4 + 16)
     return _build_body_part(
         sexpr,
