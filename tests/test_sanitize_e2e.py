@@ -309,8 +309,9 @@ def test_handoff_quarantine_setgid_and_publish_aligns_group(
 ) -> None:
     import os
     from types import SimpleNamespace
-    from mailbox_intake.poller import FetchedMessage, _write_quarantine_bundle
+
     from mailbox_intake.auth import AuthResult
+    from mailbox_intake.poller import FetchedMessage, _write_quarantine_bundle
     from mailbox_intake.sanitize_verify import _publish_staging_file
 
     # Poller -> sanitizer handoff: quarantine bundle is created inside quarantine_dir
@@ -319,7 +320,10 @@ def test_handoff_quarantine_setgid_and_publish_aligns_group(
         uidvalidity=1,
         uid=42,
         message_id="<msg1@gmail.com>",
-        auth=AuthResult(authenticated_from="alice@gmail.com", auth_evidence={"dmarc": "pass", "dkim": "pass", "spf": "pass"}),
+        auth=AuthResult(
+            authenticated_from="alice@gmail.com",
+            auth_evidence={"dmarc": "pass", "dkim": "pass", "spf": "pass"},
+        ),
         subject_raw="Hi",
         body_new_raw="Hello",
         body_quoted_raw="",
@@ -342,7 +346,10 @@ def test_handoff_quarantine_setgid_and_publish_aligns_group(
     def fake_stat(self: Path, *args, **kwargs):
         st = real_stat(self, *args, **kwargs)
         if self == mailbox_paths.released_dir:
-            return SimpleNamespace(**{k: getattr(st, k) for k in dir(st) if k.startswith("st_") and k != "st_gid"}, st_gid=st.st_gid + 1)
+            return SimpleNamespace(
+                **{k: getattr(st, k) for k in dir(st) if k.startswith("st_") and k != "st_gid"},
+                st_gid=st.st_gid + 1,
+            )
         return st
 
     monkeypatch.setattr(Path, "stat", fake_stat)
