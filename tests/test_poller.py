@@ -1,0 +1,226 @@
+"""Tests for Stage 1/2 poller runner, cursor, quotas, and quarantine drop."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+import mailbox_intake.poller as poller
+from mailbox_intake.auth import AuthResult
+from mailbox_intake.errors import STATIC_ERROR_CODES, MailboxError
+from mailbox_intake.imap_client import FetchedMessage
+from mailbox_intake.paths import MailboxPaths
+
+
+class FakeImapClient:
+    """In-memory stand-in for BoundedImapClient."""
+
+    def __init__(
+        self,
+        uidvalidity: int = 100,
+        messages: dict[int, FetchedMessage | MailboxError] | None = None,
+        *,
+        return_last_uid_on_high_min: bool = False,
+    ) -> None:
+        self.uidvalidity = uidvalidity
+        self.messages = dict(messages or {})
+        self.return_last_uid_on_high_min = return_last_uid_on_high_min
+        self.fetched_uids: list[int] = []
+
+    def select_inbox(self) -> int:
+        return self.uidvalidity
+
+    def search_uids_since(self, min_uid: int) -> list[int]:
+        uids = sorted(uid for uid in self.messages if uid >= min_uid)
+        if not uids and self.return_last_uid_on_high_min and self.messages:
+            return [max(self.messages)]
+        return uids
+
+    def fetch_authenticated_message(
+        self, uid: int, uidvalidity: int, allowlist: frozenset[str]
+    ) -> FetchedMessage:
+        assert allowlist
+        self.fetched_uids.append(uid)
+        item = self.messages[uid]
+        if isinstance(item, MailboxError):
+            raise item
+        return item
+
+
+def _make_msg(
+    uid: int,
+    *,
+    subject: str = "Hello",
+    body_new: str = "Hi there",
+    body_quoted: str = "",
+    message_id: str | None = None,
+    images_skipped: int = 0,
+    truncated: bool = False,
+) -> FetchedMessage:
+    ev = {"dmarc": "pass", "dkim": "pass", "spf": "pass", "domain": "gmail.com"}
+    mid = message_id or f"<msg-{uid}@mail.gmail.com>"
+    return FetchedMessage(
+        100,
+        uid,
+        mid,
+        AuthResult("alice@gmail.com", ev),
+        subject,
+        body_new,
+        body_quoted,
+        truncated,
+        images_skipped,
+    )
+
+
+@pytest.fixture
+def paths(tmp_path: Path) -> MailboxPaths:
+    etc_dir, var_lib = tmp_path / "etc", tmp_path / "var_lib"
+    etc_dir.mkdir()
+    (var_lib / "state").mkdir(parents=True)
+    (var_lib / "quarantine").mkdir(parents=True)
+    (etc_dir / "allowlist.txt").write_text("alice@gmail.com\nbob@gmail.com\n", encoding="utf-8")
+    (etc_dir / "mail.env").write_text(
+        "FM_MAIL_USER=\"inbox@gmail.com\"\nFM_MAIL_PASS='app-pass-16chars'\n", encoding="utf-8"
+    )
+    return MailboxPaths(etc_dir=etc_dir, var_lib_dir=var_lib)
+
+
+def test_load_mail_env_valid_and_errors(paths: MailboxPaths, tmp_path: Path) -> None:
+    cfg = poller.load_mail_env(paths.mail_env)
+    assert (cfg.user, cfg.password, cfg.imap_host) == (
+        "inbox@gmail.com",
+        "app-pass-16chars",
+        "imap.gmail.com",
+    )
+    bad_env = tmp_path / "bad.env"
+    bad_env.write_text("FM_MAIL_USER=only\n", encoding="utf-8")
+    with pytest.raises(MailboxError, match="ERR_IMAP_CONNECT"):
+        poller.load_mail_env(bad_env)
+    sym = tmp_path / "sym.env"
+    os.symlink(paths.mail_env, sym)
+    with pytest.raises(MailboxError, match="ERR_SYMLINK_REJECTED"):
+        poller.load_mail_env(sym)
+
+
+def test_poll_once_drops_atomic_quarantine_bundle(paths: MailboxPaths) -> None:
+    now = datetime(2026, 12, 7, 15, 30, 0, tzinfo=UTC)
+    client = FakeImapClient(messages={1: _make_msg(1, images_skipped=2, truncated=True)})
+    summary = poller.poll_once(paths, client=client, now=now)
+    assert summary.accepted == 1 and len(summary.quarantine_ids) == 1
+
+    qid = summary.quarantine_ids[0]
+    qfile = paths.quarantine_dir / f"{qid}.json"
+    assert stat.S_IMODE(qfile.stat().st_mode) == 0o640
+    bundle = json.loads(qfile.read_text(encoding="utf-8"))
+    assert bundle["id"] == qid
+    assert bundle["received_utc"] == "2026-12-07T15:30:00Z"
+    assert bundle["authenticated_from"] == "alice@gmail.com"
+    assert bundle["truncated"] is True and bundle["images_skipped_pre_approval"] == 2
+    assert bundle["quotas_snapshot"]["global_count"] == 1
+    assert stat.S_IMODE((paths.state_dir / "cursor.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE((paths.state_dir / "quotas.json").stat().st_mode) == 0o600
+
+
+def test_poll_once_skips_rfc3501_high_uid_and_dedups_on_uidvalidity_change(
+    paths: MailboxPaths,
+) -> None:
+    now = datetime(2026, 12, 7, 15, 30, 0, tzinfo=UTC)
+    msg1 = _make_msg(1, message_id="<m1@gmail.com>", body_new="first")
+    client1 = FakeImapClient(100, {1: msg1}, return_last_uid_on_high_min=True)
+    assert poller.poll_once(paths, client=client1, now=now).accepted == 1
+
+    client1.fetched_uids.clear()
+    assert poller.poll_once(paths, client=client1, now=now).accepted == 0
+    assert client1.fetched_uids == []
+
+    msg10_dup = _make_msg(10, message_id="<m1@gmail.com>", body_new="first")
+    msg11_new = _make_msg(11, message_id="<m2@gmail.com>", body_new="second")
+    summary3 = poller.poll_once(
+        paths, client=FakeImapClient(200, {10: msg10_dup, 11: msg11_new}), now=now
+    )
+    assert (summary3.dedup_skipped, summary3.accepted) == (1, 1)
+    cursor = poller.load_cursor(paths.state_dir)
+    assert (cursor.uidvalidity, cursor.last_uid) == (200, 11)
+
+
+def test_poll_once_records_auth_rejection_and_handles_transient_error(paths: MailboxPaths) -> None:
+    client = FakeImapClient(
+        100,
+        {
+            1: MailboxError("ERR_AUTH_TRIPLE_PASS"),
+            2: _make_msg(2),
+            3: MailboxError("ERR_IMAP_TIMEOUT"),
+        },
+    )
+    with pytest.raises(MailboxError, match="ERR_IMAP_TIMEOUT"):
+        poller.poll_once(paths, client=client, now=datetime(2026, 12, 7, 15, 30, 0, tzinfo=UTC))
+    cursor = poller.load_cursor(paths.state_dir)
+    assert cursor.last_uid == 2
+    assert cursor.rejected == [{"uidvalidity": 100, "uid": 1, "error": "ERR_AUTH_TRIPLE_PASS"}]
+    assert len(list(paths.quarantine_dir.glob("*.json"))) == 1
+
+
+def test_poll_once_enforces_daily_quotas_and_rolls_utc_date(paths: MailboxPaths) -> None:
+    day1 = datetime(2026, 12, 7, 23, 55, 0, tzinfo=UTC)
+    client = FakeImapClient(
+        100, {i: _make_msg(i, subject=f"New {i}", body_new=f"Body {i}") for i in range(1, 8)}
+    )
+    s1 = poller.poll_once(paths, client=client, now=day1)
+    assert (s1.accepted, s1.deferred, poller.load_cursor(paths.state_dir).last_uid) == (5, 1, 5)
+    client.messages[6] = _make_msg(6, subject="Re: New 1", body_new="Reply", body_quoted="> old")
+    s2 = poller.poll_once(paths, client=client, now=day1)
+    assert (s2.accepted, s2.deferred) == (1, 1)
+    s3 = poller.poll_once(paths, client=client, now=datetime(2026, 12, 8, 0, 5, 0, tzinfo=UTC))
+    assert (
+        s3.accepted,
+        s3.deferred,
+        poller.load_quotas(paths.state_dir, "2026-12-08").global_count,
+    ) == (1, 0, 1)
+
+
+def test_poll_once_enforces_global_quota_and_rejects_symlinks(
+    paths: MailboxPaths, tmp_path: Path
+) -> None:
+    (paths.state_dir / "quotas.json").write_text(
+        json.dumps(
+            {"date": "2026-12-07", "global_count": 100, "sender_accepted": {}, "sender_new": {}}
+        ),
+        encoding="utf-8",
+    )
+    summary = poller.poll_once(
+        paths,
+        client=FakeImapClient(100, {1: _make_msg(1)}),
+        now=datetime(2026, 12, 7, 12, 0, tzinfo=UTC),
+    )
+    assert (summary.accepted, summary.deferred) == (0, 1)
+
+    target = tmp_path / "outside.json"
+    target.write_text("{}", encoding="utf-8")
+    (paths.state_dir / "cursor.json").unlink()
+    os.symlink(target, paths.state_dir / "cursor.json")
+    with pytest.raises(MailboxError, match="ERR_SYMLINK_REJECTED"):
+        poller.poll_once(paths, client=FakeImapClient())
+
+
+def test_cli_main_success_and_sanitized_errors(
+    paths: MailboxPaths, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (paths.etc_dir / "mail.env").unlink()
+    assert (
+        poller.main(["--etc-dir", str(paths.etc_dir), "--var-lib-dir", str(paths.var_lib_dir)]) == 1
+    )
+    assert capsys.readouterr().out.strip() in STATIC_ERROR_CODES
+
+    monkeypatch.setattr(
+        "mailbox_intake.poller.poll_once",
+        lambda _paths: poller.PollSummary(uidvalidity=100, accepted=2, rejected=1),
+    )
+    assert (
+        poller.main(["--etc-dir", str(paths.etc_dir), "--var-lib-dir", str(paths.var_lib_dir)]) == 0
+    )
+    assert "uidvalidity=100 accepted=2 rejected=1" in capsys.readouterr().out
