@@ -55,6 +55,7 @@ class FakeImapClient:
 def _make_msg(
     uid: int,
     *,
+    sender: str = "alice@gmail.com",
     subject: str = "Hello",
     body_new: str = "Hi there",
     body_quoted: str = "",
@@ -68,7 +69,7 @@ def _make_msg(
         100,
         uid,
         mid,
-        AuthResult("alice@gmail.com", ev),
+        AuthResult(sender, ev),
         subject,
         body_new,
         body_quoted,
@@ -171,16 +172,67 @@ def test_poll_once_enforces_daily_quotas_and_rolls_utc_date(paths: MailboxPaths)
         100, {i: _make_msg(i, subject=f"New {i}", body_new=f"Body {i}") for i in range(1, 8)}
     )
     s1 = poller.poll_once(paths, client=client, now=day1)
-    assert (s1.accepted, s1.deferred, poller.load_cursor(paths.state_dir).last_uid) == (5, 1, 5)
+    c1 = poller.load_cursor(paths.state_dir)
+    assert (s1.accepted, s1.deferred, c1.last_uid, c1.deferred_uids) == (5, 2, 7, [6, 7])
     client.messages[6] = _make_msg(6, subject="Re: New 1", body_new="Reply", body_quoted="> old")
     s2 = poller.poll_once(paths, client=client, now=day1)
-    assert (s2.accepted, s2.deferred) == (1, 1)
+    assert (s2.accepted, s2.deferred, poller.load_cursor(paths.state_dir).deferred_uids) == (
+        1,
+        1,
+        [7],
+    )
     s3 = poller.poll_once(paths, client=client, now=datetime(2026, 12, 8, 0, 5, 0, tzinfo=UTC))
     assert (
         s3.accepted,
         s3.deferred,
+        poller.load_cursor(paths.state_dir).deferred_uids,
         poller.load_quotas(paths.state_dir, "2026-12-08").global_count,
-    ) == (1, 0, 1)
+    ) == (1, 0, [], 1)
+
+
+def test_poll_once_over_quota_sender_does_not_block_other_senders_or_followups(
+    paths: MailboxPaths,
+) -> None:
+    day1 = datetime(2026, 12, 7, 15, 0, 0, tzinfo=UTC)
+    day2 = datetime(2026, 12, 8, 0, 5, 0, tzinfo=UTC)
+    msgs: dict[int, FetchedMessage | MailboxError] = {
+        i: _make_msg(i, sender="alice@gmail.com", subject=f"New {i}", body_new=f"Body {i}")
+        for i in range(1, 7)
+    }
+    msgs[7] = _make_msg(7, sender="bob@gmail.com", subject="Bob hello", body_new="From Bob")
+    msgs[8] = _make_msg(
+        8,
+        sender="alice@gmail.com",
+        subject="Re: New 1",
+        body_new="Follow-up",
+        body_quoted="> Body 1",
+    )
+    client = FakeImapClient(100, msgs, return_last_uid_on_high_min=True)
+
+    s1 = poller.poll_once(paths, client=client, now=day1)
+    c1 = poller.load_cursor(paths.state_dir)
+    assert (s1.accepted, s1.deferred, c1.last_uid, c1.deferred_uids) == (7, 1, 8, [6])
+
+    client.fetched_uids.clear()
+    s2 = poller.poll_once(paths, client=client, now=day1)
+    assert (s2.accepted, s2.deferred, client.fetched_uids) == (0, 1, [6])
+
+    client.fetched_uids.clear()
+    s3 = poller.poll_once(paths, client=client, now=day2)
+    c3 = poller.load_cursor(paths.state_dir)
+    assert (s3.accepted, s3.deferred, client.fetched_uids, c3.last_uid, c3.deferred_uids) == (
+        1,
+        0,
+        [6],
+        8,
+        [],
+    )
+    assert poller.load_quotas(paths.state_dir, "2026-12-08").global_count == 1
+
+    client.fetched_uids.clear()
+    s4 = poller.poll_once(paths, client=client, now=day2)
+    assert (s4.accepted, s4.deferred, client.fetched_uids) == (0, 0, [])
+    assert len(list(paths.quarantine_dir.glob("*.json"))) == 8
 
 
 def test_poll_once_enforces_global_quota_and_rejects_symlinks(
@@ -286,6 +338,9 @@ def test_poll_once_persists_completed_progress_on_quarantine_write_error(
         {"uidvalidity": -1, "last_uid": 0},
         {"uidvalidity": 100, "last_uid": True},
         {"uidvalidity": 100, "last_uid": -1},
+        {"uidvalidity": 100, "last_uid": 0, "deferred_uids": "bad"},
+        {"uidvalidity": 100, "last_uid": 0, "deferred_uids": [True]},
+        {"uidvalidity": 100, "last_uid": 0, "deferred_uids": [-1]},
     ],
 )
 def test_load_cursor_rejects_invalid_int_fields(

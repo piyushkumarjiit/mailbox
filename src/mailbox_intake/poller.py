@@ -49,6 +49,7 @@ class CursorState:
     last_uid: int = 0
     seen_hashes: list[str] = field(default_factory=list)
     rejected: list[dict[str, object]] = field(default_factory=list)
+    deferred_uids: list[int] = field(default_factory=list)
 
     def record_seen(self, key: str) -> None:
         if key not in self.seen_hashes:
@@ -62,6 +63,16 @@ class CursorState:
         )
         if len(self.rejected) > MAX_REJECTED_RECORDS:
             del self.rejected[: len(self.rejected) - MAX_REJECTED_RECORDS]
+
+    def defer_uid(self, uid: int) -> None:
+        if uid not in self.deferred_uids:
+            self.deferred_uids.append(uid)
+            self.deferred_uids.sort()
+
+    def resolve_uid(self, uid: int) -> None:
+        if uid in self.deferred_uids:
+            self.deferred_uids.remove(uid)
+        self.last_uid = max(self.last_uid, uid)
 
 
 @dataclass
@@ -173,12 +184,20 @@ def load_cursor(state_dir: Path) -> CursorState:
     uidv = None if raw_uidv is None else _require_nonneg_int(raw_uidv)
     last_uid = _require_nonneg_int(data.get("last_uid", 0))
     seen, rejected = data.get("seen_hashes", []), data.get("rejected", [])
+    deferred_raw = data.get("deferred_uids", [])
     if not isinstance(seen, list) or not all(isinstance(x, str) for x in seen):
         raise MailboxError("ERR_INTERNAL")
     if not isinstance(rejected, list) or not all(isinstance(x, dict) for x in rejected):
         raise MailboxError("ERR_INTERNAL")
+    if not isinstance(deferred_raw, list):
+        raise MailboxError("ERR_INTERNAL")
+    deferred_uids = sorted({_require_nonneg_int(x) for x in deferred_raw})
     return CursorState(
-        uidv, last_uid, list(seen[-MAX_SEEN_HASHES:]), list(rejected[-MAX_REJECTED_RECORDS:])
+        uidv,
+        last_uid,
+        list(seen[-MAX_SEEN_HASHES:]),
+        list(rejected[-MAX_REJECTED_RECORDS:]),
+        deferred_uids,
     )
 
 
@@ -192,6 +211,7 @@ def save_cursor(state_dir: Path, cursor: CursorState) -> None:
             "last_uid": cursor.last_uid,
             "seen_hashes": cursor.seen_hashes[-MAX_SEEN_HASHES:],
             "rejected": cursor.rejected[-MAX_REJECTED_RECORDS:],
+            "deferred_uids": cursor.deferred_uids,
         },
     )
 
@@ -281,27 +301,34 @@ def _run_with_client(
     if cursor.uidvalidity != uidvalidity:
         cursor.uidvalidity = uidvalidity
         cursor.last_uid = 0
+        cursor.deferred_uids.clear()
 
     accepted = rejected = dedup_skipped = deferred = 0
     quarantine_ids: list[str] = []
 
+    deferred_set = set(cursor.deferred_uids)
+    new_uids = [
+        uid
+        for uid in client.search_uids_since(cursor.last_uid + 1)
+        if uid > cursor.last_uid and uid not in deferred_set
+    ]
+    uids_to_process = sorted(deferred_set) + new_uids
+
     try:
-        for uid in client.search_uids_since(cursor.last_uid + 1):
-            if uid <= cursor.last_uid:
-                continue
+        for uid in uids_to_process:
             try:
                 msg = client.fetch_authenticated_message(uid, uidvalidity, allowlist)
             except MailboxError as exc:
                 if exc.code in _TRANSIENT_ERRORS:
                     raise
                 cursor.record_rejection(uidvalidity, uid, exc.code)
-                cursor.last_uid = uid
+                cursor.resolve_uid(uid)
                 rejected += 1
                 continue
 
             dkey = _dedup_key(msg)
             if dkey in cursor.seen_hashes:
-                cursor.last_uid = uid
+                cursor.resolve_uid(uid)
                 dedup_skipped += 1
                 continue
 
@@ -309,14 +336,18 @@ def _run_with_client(
             followup = _is_followup(msg)
             if not quotas.can_accept(sender, is_followup=followup):
                 deferred += 1
-                break
+                if quotas.global_count >= MAX_GLOBAL_DAY:
+                    break
+                cursor.defer_uid(uid)
+                cursor.last_uid = max(cursor.last_uid, uid)
+                continue
 
             snapshot = quotas.preview_accept(sender, is_followup=followup)
             qid = _write_quarantine_bundle(paths.quarantine_dir, msg, received_utc, snapshot)
             quotas.record_accept(sender, is_followup=followup)
             quarantine_ids.append(qid)
             cursor.record_seen(dkey)
-            cursor.last_uid = uid
+            cursor.resolve_uid(uid)
             accepted += 1
     finally:
         save_quotas(paths.state_dir, quotas)
