@@ -25,14 +25,20 @@ sudo /opt/mailbox/scripts/mailbox-harden.sh harden
 ```bash
 sudo /opt/mailbox/scripts/mailbox-netns.sh setup
 ```
-This creates `mailbox-gmail`, wires a veth pair with host NAT, and installs the deny-by-default `nftables` policy (egress is restricted to resolved `imap.gmail.com:993` IPs during each poll).
+This creates `mailbox-gmail`, wires a veth pair with host NAT, adds narrow host `iptables` forward-allow rules (in `DOCKER-USER` if present, otherwise `FORWARD`) permitting outbound TCP 993 from the namespace to the default uplink plus established/related return traffic (so Docker/ufw `FORWARD` `DROP` policies do not block Gmail IMAP), and installs the deny-by-default `nftables` policy inside the namespace (egress is restricted to resolved `imap.gmail.com:993` IPs during each poll).
+
+To remove the namespace, veth pair, NAT table, and host forward-allow rules:
+```bash
+sudo /opt/mailbox/scripts/mailbox-netns.sh teardown
+```
 
 ## 5. Install systemd units
 ```bash
 sudo cp /opt/mailbox/systemd/mailbox-*.{service,timer,path} /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now mailbox-sanitize.path mailbox-sanitize.timer mailbox-poll.timer
+sudo systemctl enable --now mailbox-netns.service mailbox-sanitize.path mailbox-sanitize.timer mailbox-poll.timer mailbox-gc.timer
 ```
+`mailbox-netns.service` recreates `mailbox-gmail` and its NAT/forward rules across reboots (`mailbox-poll.service` requires and orders after it). `mailbox-gc.timer` runs `mailbox-gc.sh gc` daily (`Persistent=true`).
 
 ## 6. Register Firstmate pull-only check shim (zero Firstmate PRs)
 ```bash
@@ -45,5 +51,5 @@ Add the standing rule in `/home/agentic/firstmate/data/captain.md`: never open `
 
 ## 7. Verify isolation and operations
 - Probe isolation before adding real credentials: `sudo /opt/mailbox/scripts/host-integration-probe.sh`
-- Retention GC (30d `released`/`rejected`/`archive`, 24h `quarantine`): `sudo /opt/mailbox/scripts/mailbox-gc.sh gc`
+- Retention GC (automated daily by `mailbox-gc.timer`; 30d `released`/`rejected`/`archive`, 24h `quarantine`): `sudo /opt/mailbox/scripts/mailbox-gc.sh gc`
 - Emergency stop: `sudo /opt/mailbox/scripts/mailbox-gc.sh emergency-stop`

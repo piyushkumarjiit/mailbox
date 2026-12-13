@@ -22,6 +22,7 @@ usage() {
   cat <<'EOF'
 Usage:
   mailbox-netns.sh setup [--dry-run] [--netns NAME] [--uplink IFACE] [--host-cidr CIDR] [--ns-cidr CIDR]
+  mailbox-netns.sh teardown [--dry-run] [--netns NAME] [--uplink IFACE] [--ns-cidr CIDR]
   mailbox-netns.sh render-nft [--host HOST]
   mailbox-netns.sh render-hosts [--host HOST]
   mailbox-netns.sh run [--dry-run] [--host HOST] [--netns NAME] [--user USER] -- <cmd...>
@@ -124,6 +125,46 @@ render_private_hosts() {
   done
 }
 
+detect_fwd_chain() {
+  if iptables -n -L DOCKER-USER >/dev/null 2>&1; then
+    printf 'DOCKER-USER\n'
+  else
+    printf 'FORWARD\n'
+  fi
+}
+
+ensure_forward_rules() {
+  local uplink=$1 ns_ip=$2 fwd_chain
+  fwd_chain=$(detect_fwd_chain)
+  if ! iptables -C "$fwd_chain" -i "$uplink" -o "$VETH_HOST" -d "$ns_ip" \
+    -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null; then
+    iptables -I "$fwd_chain" 1 -i "$uplink" -o "$VETH_HOST" -d "$ns_ip" \
+      -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  fi
+  if ! iptables -C "$fwd_chain" -i "$VETH_HOST" -o "$uplink" -s "$ns_ip" \
+    -p tcp --dport 993 -j ACCEPT 2>/dev/null; then
+    iptables -I "$fwd_chain" 1 -i "$VETH_HOST" -o "$uplink" -s "$ns_ip" \
+      -p tcp --dport 993 -j ACCEPT
+  fi
+}
+
+remove_forward_rules() {
+  local uplink=$1 ns_ip=$2 chain
+  for chain in DOCKER-USER FORWARD; do
+    iptables -n -L "$chain" >/dev/null 2>&1 || continue
+    while iptables -C "$chain" -i "$VETH_HOST" -o "$uplink" -s "$ns_ip" \
+      -p tcp --dport 993 -j ACCEPT 2>/dev/null; do
+      iptables -D "$chain" -i "$VETH_HOST" -o "$uplink" -s "$ns_ip" \
+        -p tcp --dport 993 -j ACCEPT
+    done
+    while iptables -C "$chain" -i "$uplink" -o "$VETH_HOST" -d "$ns_ip" \
+      -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null; do
+      iptables -D "$chain" -i "$uplink" -o "$VETH_HOST" -d "$ns_ip" \
+        -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    done
+  done
+}
+
 setup_netns() {
   local host_ip=${HOST_CIDR%/*}
   local ns_ip=${NS_CIDR%/*}
@@ -153,13 +194,18 @@ EOF
     printf 'ip -n %q route replace default via %q\n' "$NETNS_NAME" "$host_ip"
     printf 'sysctl -q -w net.ipv4.ip_forward=1\n'
     printf '# --- host nat ---\n%s\n' "$nat_ruleset"
+    printf '# --- host forward (DOCKER-USER if present, else FORWARD) ---\n'
+    printf 'iptables -I <fwd-chain> 1 -i %q -o %q -s %q -p tcp --dport 993 -j ACCEPT\n' \
+      "$VETH_HOST" "$uplink" "$ns_ip"
+    printf 'iptables -I <fwd-chain> 1 -i %q -o %q -d %q -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n' \
+      "$uplink" "$VETH_HOST" "$ns_ip"
     printf '# --- netns deny-by-default (%s) ---\n%s\n' "$NETNS_NAME" "$base_ruleset"
     return 0
   fi
 
   [ "$(id -u)" -eq 0 ] || die "must run as root (or use --dry-run)"
   local tool
-  for tool in ip nft sysctl awk; do
+  for tool in ip nft iptables sysctl awk; do
     command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
   done
 
@@ -194,7 +240,45 @@ table ip mailbox_nat {
   }
 }
 EOF
+  ensure_forward_rules "$uplink" "$ns_ip"
   printf '%s\n' "$base_ruleset" | ip netns exec "$NETNS_NAME" nft -f -
+}
+
+teardown_netns() {
+  local ns_ip=${NS_CIDR%/*}
+  local uplink=${UPLINK_IFACE:-}
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    [ -n "$uplink" ] || uplink="<default-uplink>"
+    printf 'iptables -D <fwd-chain> -i %q -o %q -s %q -p tcp --dport 993 -j ACCEPT\n' \
+      "$VETH_HOST" "$uplink" "$ns_ip"
+    printf 'iptables -D <fwd-chain> -i %q -o %q -d %q -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n' \
+      "$uplink" "$VETH_HOST" "$ns_ip"
+    printf 'nft delete table ip mailbox_nat\n'
+    printf 'ip link del %q\n' "$VETH_HOST"
+    printf 'ip netns del %q\n' "$NETNS_NAME"
+    return 0
+  fi
+
+  [ "$(id -u)" -eq 0 ] || die "must run as root (or use --dry-run)"
+  local tool
+  for tool in ip nft awk; do
+    command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
+  done
+
+  if [ -z "$uplink" ]; then
+    uplink=$(ip route show default | awk '/^default/ {print $5; exit}')
+  fi
+  if [ -n "$uplink" ] && command -v iptables >/dev/null 2>&1; then
+    remove_forward_rules "$uplink" "$ns_ip"
+  fi
+  nft delete table ip mailbox_nat >/dev/null 2>&1 || true
+  if ip link show dev "$VETH_HOST" >/dev/null 2>&1; then
+    ip link del "$VETH_HOST"
+  fi
+  if ip netns list | awk '{print $1}' | grep -Fxq "$NETNS_NAME"; then
+    ip netns del "$NETNS_NAME"
+  fi
 }
 
 run_wrapped() {
@@ -265,7 +349,7 @@ main() {
       [ -n "$cmd" ]
       exit 0
       ;;
-    setup|render-nft|render-hosts|run)
+    setup|teardown|render-nft|render-hosts|run)
       shift
       ;;
     *)
@@ -321,6 +405,10 @@ main() {
 
   if [ "$cmd" = "setup" ]; then
     setup_netns
+    return 0
+  fi
+  if [ "$cmd" = "teardown" ]; then
+    teardown_netns
     return 0
   fi
 

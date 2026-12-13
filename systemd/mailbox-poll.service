@@ -1,7 +1,8 @@
 [Unit]
 Description=Mailbox Gmail Stage 1/2 Poller (isolated netns)
-After=network-online.target
+After=network-online.target mailbox-netns.service
 Wants=network-online.target
+Requires=mailbox-netns.service
 
 [Service]
 Type=oneshot

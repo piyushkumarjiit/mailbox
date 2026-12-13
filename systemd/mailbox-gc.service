@@ -1,0 +1,19 @@
+[Unit]
+Description=Mailbox retention GC and quarantine cleanup
+
+[Service]
+Type=oneshot
+# Runs as root because quarantine is owned by mailbox-poller:mailbox-sanitizer (2750)
+# while released/rejected/archive are owned by mailbox-sanitizer.
+ExecStart=/opt/mailbox/scripts/mailbox-gc.sh gc
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+MemoryMax=128M
+CPUQuota=25%
+TasksMax=16
+TimeoutStartSec=60s
+ReadWritePaths=/var/lib/mailbox/quarantine /var/lib/mailbox/released /var/lib/mailbox/rejected /var/lib/mailbox/archive

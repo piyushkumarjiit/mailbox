@@ -158,6 +158,22 @@ test_netns_wrapper() {
   assert_contains "$setup_out" "ip netns add mailbox-gmail" "setup must create mailbox-gmail netns"
   assert_contains "$setup_out" "table ip mailbox_nat" "setup must configure NAT"
   assert_contains "$setup_out" "table inet mailbox_egress" "setup must install deny-by-default egress table"
+  assert_contains "$setup_out" "-i veth-mbx-host -o eth0 -s 10.200.200.2 -p tcp --dport 993 -j ACCEPT" "setup must allow outbound TCP 993 from netns"
+  assert_contains "$setup_out" "-i eth0 -o veth-mbx-host -d 10.200.200.2 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" "setup must allow established/related return traffic"
+
+  local setup_custom_out
+  setup_custom_out=$("$NETNS_SH" setup --dry-run --uplink ens3 --ns-cidr 10.201.0.2/30)
+  assert_contains "$setup_custom_out" "-i veth-mbx-host -o ens3 -s 10.201.0.2 -p tcp --dport 993 -j ACCEPT" "setup must respect custom uplink and ns-cidr"
+  assert_contains "$setup_custom_out" "-i ens3 -o veth-mbx-host -d 10.201.0.2 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" "setup must respect custom uplink and ns-cidr for return rule"
+
+  local teardown_out
+  teardown_out=$("$NETNS_SH" teardown --dry-run --uplink eth0)
+  assert_contains "$teardown_out" "iptables -D" "teardown must delete forward rules"
+  assert_contains "$teardown_out" "-i veth-mbx-host -o eth0 -s 10.200.200.2 -p tcp --dport 993 -j ACCEPT" "teardown must remove outbound TCP 993 rule"
+  assert_contains "$teardown_out" "-i eth0 -o veth-mbx-host -d 10.200.200.2 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" "teardown must remove return traffic rule"
+  assert_contains "$teardown_out" "nft delete table ip mailbox_nat" "teardown must remove mailbox_nat table"
+  assert_contains "$teardown_out" "ip link del veth-mbx-host" "teardown must remove veth link"
+  assert_contains "$teardown_out" "ip netns del mailbox-gmail" "teardown must remove mailbox-gmail netns"
 
   # Reject poisoned / non-global IPs.
   local bad_ip
