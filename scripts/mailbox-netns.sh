@@ -148,20 +148,35 @@ ensure_forward_rules() {
   fi
 }
 
+is_mailbox_forward_rule() {
+  local ns_ip=$1 veth=0 addr=0 prev="" word
+  shift
+  for word in "$@"; do
+    case "$prev" in
+      -i|-o)
+        if [ "$word" = "$VETH_HOST" ]; then veth=1; fi
+        ;;
+      -s|-d)
+        if [ "$word" = "$ns_ip" ] || [ "$word" = "$ns_ip/32" ]; then addr=1; fi
+        ;;
+    esac
+    prev=$word
+  done
+  [ "$veth" -eq 1 ] && [ "$addr" -eq 1 ]
+}
+
 remove_forward_rules() {
-  local uplink=$1 ns_ip=$2 chain
+  local ns_ip=$1 chain rule
+  local -a spec
   for chain in DOCKER-USER FORWARD; do
     iptables -n -L "$chain" >/dev/null 2>&1 || continue
-    while iptables -C "$chain" -i "$VETH_HOST" -o "$uplink" -s "$ns_ip" \
-      -p tcp --dport 993 -j ACCEPT 2>/dev/null; do
-      iptables -D "$chain" -i "$VETH_HOST" -o "$uplink" -s "$ns_ip" \
-        -p tcp --dport 993 -j ACCEPT
-    done
-    while iptables -C "$chain" -i "$uplink" -o "$VETH_HOST" -d "$ns_ip" \
-      -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null; do
-      iptables -D "$chain" -i "$uplink" -o "$VETH_HOST" -d "$ns_ip" \
-        -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-    done
+    while IFS= read -r rule; do
+      read -ra spec <<<"$rule"
+      [ "${spec[0]:-}" = "-A" ] || continue
+      if is_mailbox_forward_rule "$ns_ip" "${spec[@]:2}"; then
+        iptables -D "$chain" "${spec[@]:2}"
+      fi
+    done < <(iptables -S "$chain")
   done
 }
 
@@ -249,7 +264,7 @@ teardown_netns() {
   local uplink=${UPLINK_IFACE:-}
 
   if [ "$DRY_RUN" -eq 1 ]; then
-    [ -n "$uplink" ] || uplink="<default-uplink>"
+    [ -n "$uplink" ] || uplink="<any-uplink>"
     printf 'iptables -D <fwd-chain> -i %q -o %q -s %q -p tcp --dport 993 -j ACCEPT\n' \
       "$VETH_HOST" "$uplink" "$ns_ip"
     printf 'iptables -D <fwd-chain> -i %q -o %q -d %q -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n' \
@@ -266,11 +281,8 @@ teardown_netns() {
     command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
   done
 
-  if [ -z "$uplink" ]; then
-    uplink=$(ip route show default | awk '/^default/ {print $5; exit}')
-  fi
-  if [ -n "$uplink" ] && command -v iptables >/dev/null 2>&1; then
-    remove_forward_rules "$uplink" "$ns_ip"
+  if command -v iptables >/dev/null 2>&1; then
+    remove_forward_rules "$ns_ip"
   fi
   nft delete table ip mailbox_nat >/dev/null 2>&1 || true
   if ip link show dev "$VETH_HOST" >/dev/null 2>&1; then
