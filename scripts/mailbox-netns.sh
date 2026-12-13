@@ -166,17 +166,17 @@ is_mailbox_forward_rule() {
 }
 
 remove_forward_rules() {
-  local ns_ip=$1 chain rule
+  local ns_ip=$1 chain rule rules
   local -a spec
   for chain in DOCKER-USER FORWARD; do
-    iptables -n -L "$chain" >/dev/null 2>&1 || continue
+    rules=$(iptables -S "$chain" 2>/dev/null) || continue
     while IFS= read -r rule; do
       read -ra spec <<<"$rule"
       [ "${spec[0]:-}" = "-A" ] || continue
       if is_mailbox_forward_rule "$ns_ip" "${spec[@]:2}"; then
         iptables -D "$chain" "${spec[@]:2}"
       fi
-    done < <(iptables -S "$chain")
+    done <<<"$rules"
   done
 }
 

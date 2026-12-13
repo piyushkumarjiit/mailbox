@@ -203,7 +203,7 @@ exit 0
 EOF
   cat > "$bin/nft" <<'EOF'
 #!/usr/bin/env bash
-cat >/dev/null 2>&1 || true
+if [ "$*" = "-f -" ]; then cat >/dev/null; fi
 exit 0
 EOF
   cat > "$bin/ip" <<'EOF'
@@ -214,7 +214,8 @@ case "$*" in
   "netns list") cat "$state/netns" 2>/dev/null; exit 0 ;;
   "netns add "*) echo "$3" >> "$state/netns"; exit 0 ;;
   "netns del "*) : > "$state/netns"; exit 0 ;;
-  "netns exec "*) cat >/dev/null; exit 0 ;;
+  "netns exec "*" nft -f -") cat >/dev/null; exit 0 ;;
+  "netns exec "*) exit 0 ;;
   "link show dev "*) grep -Fxq "$4" "$state/links" 2>/dev/null; exit ;;
   "link add "*) printf '%s\n%s\n' "$3" "$7" >> "$state/links"; exit 0 ;;
   "link del "*) : > "$state/links"; exit 0 ;;
