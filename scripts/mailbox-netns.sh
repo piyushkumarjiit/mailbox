@@ -22,7 +22,6 @@ usage() {
   cat <<'EOF'
 Usage:
   mailbox-netns.sh setup [--dry-run] [--netns NAME] [--uplink IFACE] [--host-cidr CIDR] [--ns-cidr CIDR]
-  mailbox-netns.sh teardown [--dry-run] [--netns NAME] [--uplink IFACE] [--ns-cidr CIDR]
   mailbox-netns.sh render-nft [--host HOST]
   mailbox-netns.sh render-hosts [--host HOST]
   mailbox-netns.sh run [--dry-run] [--host HOST] [--netns NAME] [--user USER] -- <cmd...>
@@ -148,38 +147,6 @@ ensure_forward_rules() {
   fi
 }
 
-is_mailbox_forward_rule() {
-  local ns_ip=$1 veth=0 addr=0 prev="" word
-  shift
-  for word in "$@"; do
-    case "$prev" in
-      -i|-o)
-        if [ "$word" = "$VETH_HOST" ]; then veth=1; fi
-        ;;
-      -s|-d)
-        if [ "$word" = "$ns_ip" ] || [ "$word" = "$ns_ip/32" ]; then addr=1; fi
-        ;;
-    esac
-    prev=$word
-  done
-  [ "$veth" -eq 1 ] && [ "$addr" -eq 1 ]
-}
-
-remove_forward_rules() {
-  local ns_ip=$1 chain rule rules
-  local -a spec
-  for chain in DOCKER-USER FORWARD; do
-    rules=$(iptables -S "$chain" 2>/dev/null) || continue
-    while IFS= read -r rule; do
-      read -ra spec <<<"$rule"
-      [ "${spec[0]:-}" = "-A" ] || continue
-      if is_mailbox_forward_rule "$ns_ip" "${spec[@]:2}"; then
-        iptables -D "$chain" "${spec[@]:2}"
-      fi
-    done <<<"$rules"
-  done
-}
-
 setup_netns() {
   local host_ip=${HOST_CIDR%/*}
   local ns_ip=${NS_CIDR%/*}
@@ -259,40 +226,6 @@ EOF
   printf '%s\n' "$base_ruleset" | ip netns exec "$NETNS_NAME" nft -f -
 }
 
-teardown_netns() {
-  local ns_ip=${NS_CIDR%/*}
-  local uplink=${UPLINK_IFACE:-}
-
-  if [ "$DRY_RUN" -eq 1 ]; then
-    [ -n "$uplink" ] || uplink="<any-uplink>"
-    printf 'iptables -D <fwd-chain> -i %q -o %q -s %q -p tcp --dport 993 -j ACCEPT\n' \
-      "$VETH_HOST" "$uplink" "$ns_ip"
-    printf 'iptables -D <fwd-chain> -i %q -o %q -d %q -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n' \
-      "$uplink" "$VETH_HOST" "$ns_ip"
-    printf 'nft delete table ip mailbox_nat\n'
-    printf 'ip link del %q\n' "$VETH_HOST"
-    printf 'ip netns del %q\n' "$NETNS_NAME"
-    return 0
-  fi
-
-  [ "$(id -u)" -eq 0 ] || die "must run as root (or use --dry-run)"
-  local tool
-  for tool in ip nft awk; do
-    command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
-  done
-
-  if command -v iptables >/dev/null 2>&1; then
-    remove_forward_rules "$ns_ip"
-  fi
-  nft delete table ip mailbox_nat >/dev/null 2>&1 || true
-  if ip link show dev "$VETH_HOST" >/dev/null 2>&1; then
-    ip link del "$VETH_HOST"
-  fi
-  if ip netns list | awk '{print $1}' | grep -Fxq "$NETNS_NAME"; then
-    ip netns del "$NETNS_NAME"
-  fi
-}
-
 run_wrapped() {
   local v4=$1 v6=$2
   shift 2
@@ -361,7 +294,7 @@ main() {
       [ -n "$cmd" ]
       exit 0
       ;;
-    setup|teardown|render-nft|render-hosts|run)
+    setup|render-nft|render-hosts|run)
       shift
       ;;
     *)
@@ -417,10 +350,6 @@ main() {
 
   if [ "$cmd" = "setup" ]; then
     setup_netns
-    return 0
-  fi
-  if [ "$cmd" = "teardown" ]; then
-    teardown_netns
     return 0
   fi
 

@@ -8,7 +8,6 @@ Before=mailbox-poll.service
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/opt/mailbox/scripts/mailbox-netns.sh setup
-ExecStop=/opt/mailbox/scripts/mailbox-netns.sh teardown
 TimeoutStartSec=30s
 
 [Install]

@@ -166,15 +166,6 @@ test_netns_wrapper() {
   assert_contains "$setup_custom_out" "-i veth-mbx-host -o ens3 -s 10.201.0.2 -p tcp --dport 993 -j ACCEPT" "setup must respect custom uplink and ns-cidr"
   assert_contains "$setup_custom_out" "-i ens3 -o veth-mbx-host -d 10.201.0.2 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" "setup must respect custom uplink and ns-cidr for return rule"
 
-  local teardown_out
-  teardown_out=$("$NETNS_SH" teardown --dry-run --uplink eth0)
-  assert_contains "$teardown_out" "iptables -D" "teardown must delete forward rules"
-  assert_contains "$teardown_out" "-i veth-mbx-host -o eth0 -s 10.200.200.2 -p tcp --dport 993 -j ACCEPT" "teardown must remove outbound TCP 993 rule"
-  assert_contains "$teardown_out" "-i eth0 -o veth-mbx-host -d 10.200.200.2 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" "teardown must remove return traffic rule"
-  assert_contains "$teardown_out" "nft delete table ip mailbox_nat" "teardown must remove mailbox_nat table"
-  assert_contains "$teardown_out" "ip link del veth-mbx-host" "teardown must remove veth link"
-  assert_contains "$teardown_out" "ip netns del mailbox-gmail" "teardown must remove mailbox-gmail netns"
-
   # Reject poisoned / non-global IPs.
   local bad_ip
   for bad_ip in "127.0.0.1" "10.0.0.1" "172.16.0.1" "192.168.1.1" "169.254.169.254" "::1" "fe80::1"; do
@@ -213,12 +204,10 @@ case "$*" in
   "route show default") cat "$state/default_route" 2>/dev/null; exit 0 ;;
   "netns list") cat "$state/netns" 2>/dev/null; exit 0 ;;
   "netns add "*) echo "$3" >> "$state/netns"; exit 0 ;;
-  "netns del "*) : > "$state/netns"; exit 0 ;;
   "netns exec "*" nft -f -") cat >/dev/null; exit 0 ;;
   "netns exec "*) exit 0 ;;
   "link show dev "*) grep -Fxq "$4" "$state/links" 2>/dev/null; exit ;;
   "link add "*) printf '%s\n%s\n' "$3" "$7" >> "$state/links"; exit 0 ;;
-  "link del "*) : > "$state/links"; exit 0 ;;
 esac
 exit 0
 EOF
@@ -256,14 +245,8 @@ f="$dir/$chain"
 [ -f "$f" ] || exit 1
 case "$op" in
   -L) exit 0 ;;
-  -S) printf -- '-N %s\n' "$chain"; sed "s/^/-A $chain /" "$f"; exit 0 ;;
   -C) grep -Fxq -- "$(canon "$@")" "$f"; exit ;;
   -I) shift; { canon "$@"; printf '\n'; cat "$f"; } > "$f.new"; mv "$f.new" "$f"; exit 0 ;;
-  -D)
-    rule=$(canon "$@")
-    n=$(grep -Fxn -- "$rule" "$f" | head -n1 | cut -d: -f1)
-    [ -n "$n" ] || exit 1
-    sed -i "${n}d" "$f"; exit 0 ;;
 esac
 exit 2
 EOF
@@ -292,19 +275,12 @@ test_netns_forward_rules_real() {
   "${env_prefix[@]}" "$NETNS_SH" setup || fail "second stubbed setup should succeed"
   [ "$(wc -l < "$du")" -eq 3 ] || fail "repeated setup must not duplicate forward rules"
 
-  echo "default via 198.51.100.1 dev wlan0" > "$state/default_route"
-  "${env_prefix[@]}" "$NETNS_SH" teardown || fail "stubbed teardown should succeed"
-  [ "$(cat "$du")" = "$unrelated" ] || fail "teardown must remove exactly the mailbox rules after the default route moved (got: $(cat "$du"))"
-
   rm -f "$du"
   printf '%s\n' "$unrelated" > "$fw"
   echo "default via 192.0.2.1 dev eth0" > "$state/default_route"
   "${env_prefix[@]}" "$NETNS_SH" setup || fail "stubbed setup (FORWARD) should succeed"
   grep -Fxq -- "$out_rule" "$fw" || fail "setup must fall back to FORWARD for tcp/993 rule"
   [ "$(wc -l < "$fw")" -eq 3 ] || fail "setup must add exactly two rules to FORWARD"
-  : > "$state/default_route"
-  "${env_prefix[@]}" "$NETNS_SH" teardown || fail "stubbed teardown without default route should succeed"
-  [ "$(cat "$fw")" = "$unrelated" ] || fail "teardown must remove FORWARD mailbox rules without a default route"
 }
 
 test_harden_and_verify

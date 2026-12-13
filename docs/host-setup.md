@@ -27,11 +27,6 @@ sudo /opt/mailbox/scripts/mailbox-netns.sh setup
 ```
 This creates `mailbox-gmail`, wires a veth pair with host NAT, adds narrow host `iptables` forward-allow rules (in `DOCKER-USER` if present, otherwise `FORWARD`) permitting outbound TCP 993 from the namespace to the default uplink plus established/related return traffic (so Docker/ufw `FORWARD` `DROP` policies do not block Gmail IMAP), and installs the deny-by-default `nftables` policy inside the namespace (egress is restricted to resolved `imap.gmail.com:993` IPs during each poll).
 
-To remove the namespace, veth pair, NAT table, and host forward-allow rules:
-```bash
-sudo /opt/mailbox/scripts/mailbox-netns.sh teardown
-```
-
 ## 5. Install systemd units
 ```bash
 sudo cp /opt/mailbox/systemd/mailbox-*.{service,timer,path} /etc/systemd/system/

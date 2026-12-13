@@ -29,7 +29,6 @@ expected = {
         ("Service", "Type", "oneshot"),
         ("Service", "RemainAfterExit", "yes"),
         ("Service", "ExecStart", "/opt/mailbox/scripts/mailbox-netns.sh setup"),
-        ("Service", "ExecStop", "/opt/mailbox/scripts/mailbox-netns.sh teardown"),
         ("Install", "WantedBy", "multi-user.target"),
     ],
     "mailbox-poll.service": [
