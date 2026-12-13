@@ -16,7 +16,7 @@ assert_eq() {
   fi
 }
 
-# 1. Static validation of all 5 systemd units via structured INI parsing
+# 1. Static validation of all 8 systemd units via structured INI parsing
 python3 - "$ROOT_DIR/systemd" <<'PY'
 import configparser
 import pathlib
@@ -24,7 +24,15 @@ import sys
 
 systemd_dir = pathlib.Path(sys.argv[1])
 expected = {
+    "mailbox-netns.service": [
+        ("Unit", "Before", "mailbox-poll.service"),
+        ("Service", "Type", "oneshot"),
+        ("Service", "RemainAfterExit", "yes"),
+        ("Service", "ExecStart", "/opt/mailbox/scripts/mailbox-netns.sh setup"),
+        ("Install", "WantedBy", "multi-user.target"),
+    ],
     "mailbox-poll.service": [
+        ("Unit", "Requires", "mailbox-netns.service"),
         ("Service", "NoNewPrivileges", "yes"),
         ("Service", "ProtectSystem", "strict"),
     ],
@@ -43,6 +51,20 @@ expected = {
     "mailbox-sanitize.timer": [
         ("Timer", "OnUnitActiveSec", "60s"),
     ],
+    "mailbox-gc.service": [
+        ("Service", "Type", "oneshot"),
+        ("Service", "ExecStart", "/opt/mailbox/scripts/mailbox-gc.sh gc"),
+        ("Service", "PrivateNetwork", "yes"),
+        ("Service", "NoNewPrivileges", "yes"),
+        ("Service", "ProtectSystem", "strict"),
+        ("Service", "ProtectHome", "yes"),
+        ("Service", "PrivateTmp", "yes"),
+    ],
+    "mailbox-gc.timer": [
+        ("Timer", "OnCalendar", "daily"),
+        ("Timer", "Persistent", "true"),
+        ("Install", "WantedBy", "timers.target"),
+    ],
 }
 
 for unit_name, checks in expected.items():
@@ -60,11 +82,27 @@ for unit_name, checks in expected.items():
             raise SystemExit(
                 f"FAIL: {unit_name} [{section}] {key} expected={want!r} actual={got!r}"
             )
+    if unit_name == "mailbox-netns.service":
+        after = parser.get("Unit", "After", fallback="")
+        if "network-online.target" not in after.split():
+            raise SystemExit(
+                f"FAIL: {unit_name} [Unit] After missing network-online.target: {after!r}"
+            )
     if unit_name == "mailbox-poll.service":
+        after = parser.get("Unit", "After", fallback="")
+        if "mailbox-netns.service" not in after.split():
+            raise SystemExit(
+                f"FAIL: {unit_name} [Unit] After missing mailbox-netns.service: {after!r}"
+            )
         exec_start = parser.get("Service", "ExecStart", fallback="")
         if "mailbox-netns.sh run" not in exec_start:
             raise SystemExit(
                 f"FAIL: {unit_name} [Service] ExecStart missing mailbox-netns.sh run: {exec_start!r}"
+            )
+    if unit_name == "mailbox-gc.service":
+        if parser.has_option("Service", "User"):
+            raise SystemExit(
+                f"FAIL: {unit_name} must not set User= (needs root to unlink across mailbox-poller quarantine and mailbox-sanitizer dirs)"
             )
 PY
 

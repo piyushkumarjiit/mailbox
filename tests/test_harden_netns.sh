@@ -158,6 +158,13 @@ test_netns_wrapper() {
   assert_contains "$setup_out" "ip netns add mailbox-gmail" "setup must create mailbox-gmail netns"
   assert_contains "$setup_out" "table ip mailbox_nat" "setup must configure NAT"
   assert_contains "$setup_out" "table inet mailbox_egress" "setup must install deny-by-default egress table"
+  assert_contains "$setup_out" "-i veth-mbx-host -o eth0 -s 10.200.200.2 -p tcp --dport 993 -j ACCEPT" "setup must allow outbound TCP 993 from netns"
+  assert_contains "$setup_out" "-i eth0 -o veth-mbx-host -d 10.200.200.2 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" "setup must allow established/related return traffic"
+
+  local setup_custom_out
+  setup_custom_out=$("$NETNS_SH" setup --dry-run --uplink ens3 --ns-cidr 10.201.0.2/30)
+  assert_contains "$setup_custom_out" "-i veth-mbx-host -o ens3 -s 10.201.0.2 -p tcp --dport 993 -j ACCEPT" "setup must respect custom uplink and ns-cidr"
+  assert_contains "$setup_custom_out" "-i ens3 -o veth-mbx-host -d 10.201.0.2 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT" "setup must respect custom uplink and ns-cidr for return rule"
 
   # Reject poisoned / non-global IPs.
   local bad_ip
@@ -174,6 +181,109 @@ test_netns_wrapper() {
   fi
 }
 
+make_netns_stubs() {
+  local bin=$1 state=$2
+  mkdir -p "$bin" "$state/chains"
+  cat > "$bin/id" <<'EOF'
+#!/usr/bin/env bash
+echo 0
+EOF
+  cat > "$bin/sysctl" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+  cat > "$bin/nft" <<'EOF'
+#!/usr/bin/env bash
+if [ "$*" = "-f -" ]; then cat >/dev/null; fi
+exit 0
+EOF
+  cat > "$bin/ip" <<'EOF'
+#!/usr/bin/env bash
+state=$STUB_STATE
+case "$*" in
+  "route show default") cat "$state/default_route" 2>/dev/null; exit 0 ;;
+  "netns list") cat "$state/netns" 2>/dev/null; exit 0 ;;
+  "netns add "*) echo "$3" >> "$state/netns"; exit 0 ;;
+  "netns exec "*" nft -f -") cat >/dev/null; exit 0 ;;
+  "netns exec "*) exit 0 ;;
+  "link show dev "*) grep -Fxq "$4" "$state/links" 2>/dev/null; exit ;;
+  "link add "*) printf '%s\n%s\n' "$3" "$7" >> "$state/links"; exit 0 ;;
+esac
+exit 0
+EOF
+  # Fake iptables storing per-chain rules in `iptables -S` canonical form
+  # (-s/-d as /32, -s -d -i -o -p order, implicit -m tcp before --dport).
+  cat > "$bin/iptables" <<'EOF'
+#!/usr/bin/env bash
+dir=$STUB_STATE/chains
+canon() {
+  local s="" d="" i="" o="" p="" rest=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      -s) s=$2; case "$s" in */*) ;; *) s="$s/32" ;; esac; shift 2 ;;
+      -d) d=$2; case "$d" in */*) ;; *) d="$d/32" ;; esac; shift 2 ;;
+      -i) i=$2; shift 2 ;;
+      -o) o=$2; shift 2 ;;
+      -p) p=$2; shift 2 ;;
+      -m) if [ "$2" = tcp ]; then shift 2; else rest+=("$1" "$2"); shift 2; fi ;;
+      --dport) rest+=(-m tcp "$1" "$2"); shift 2 ;;
+      *) rest+=("$1"); shift ;;
+    esac
+  done
+  local out=()
+  [ -n "$s" ] && out+=(-s "$s")
+  [ -n "$d" ] && out+=(-d "$d")
+  [ -n "$i" ] && out+=(-i "$i")
+  [ -n "$o" ] && out+=(-o "$o")
+  [ -n "$p" ] && out+=(-p "$p")
+  out+=("${rest[@]}")
+  printf '%s' "${out[*]}"
+}
+[ "$1" = -n ] && shift
+op=$1 chain=$2; shift 2
+f="$dir/$chain"
+[ -f "$f" ] || exit 1
+case "$op" in
+  -L) exit 0 ;;
+  -C) grep -Fxq -- "$(canon "$@")" "$f"; exit ;;
+  -I) shift; { canon "$@"; printf '\n'; cat "$f"; } > "$f.new"; mv "$f.new" "$f"; exit 0 ;;
+esac
+exit 2
+EOF
+  chmod +x "$bin"/*
+}
+
+test_netns_forward_rules_real() {
+  local bin="$TMP_ROOT/stub-bin" state="$TMP_ROOT/stub-state"
+  make_netns_stubs "$bin" "$state"
+  local unrelated="-s 172.17.0.0/16 -j RETURN"
+  local out_rule="-s 10.200.200.2/32 -i veth-mbx-host -o eth0 -p tcp -m tcp --dport 993 -j ACCEPT"
+  local ret_rule="-d 10.200.200.2/32 -i eth0 -o veth-mbx-host -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT"
+  local env_prefix=(env PATH="$bin:$PATH" STUB_STATE="$state")
+  local du="$state/chains/DOCKER-USER" fw="$state/chains/FORWARD"
+
+  printf '%s\n' "$unrelated" > "$du"
+  : > "$fw"
+  echo "default via 192.0.2.1 dev eth0 proto dhcp" > "$state/default_route"
+
+  "${env_prefix[@]}" "$NETNS_SH" setup || fail "stubbed setup should succeed"
+  grep -Fxq -- "$out_rule" "$du" || fail "setup must allow veth-mbx-host -> eth0 tcp/993 from 10.200.200.2 in DOCKER-USER"
+  grep -Fxq -- "$ret_rule" "$du" || fail "setup must allow established/related eth0 -> veth-mbx-host return traffic in DOCKER-USER"
+  [ "$(wc -l < "$du")" -eq 3 ] || fail "setup must add exactly two rules to DOCKER-USER"
+  [ ! -s "$fw" ] || fail "setup must not touch FORWARD when DOCKER-USER exists"
+
+  "${env_prefix[@]}" "$NETNS_SH" setup || fail "second stubbed setup should succeed"
+  [ "$(wc -l < "$du")" -eq 3 ] || fail "repeated setup must not duplicate forward rules"
+
+  rm -f "$du"
+  printf '%s\n' "$unrelated" > "$fw"
+  echo "default via 192.0.2.1 dev eth0" > "$state/default_route"
+  "${env_prefix[@]}" "$NETNS_SH" setup || fail "stubbed setup (FORWARD) should succeed"
+  grep -Fxq -- "$out_rule" "$fw" || fail "setup must fall back to FORWARD for tcp/993 rule"
+  [ "$(wc -l < "$fw")" -eq 3 ] || fail "setup must add exactly two rules to FORWARD"
+}
+
 test_harden_and_verify
 test_netns_wrapper
+test_netns_forward_rules_real
 printf 'PASS: test_harden_netns.sh\n'

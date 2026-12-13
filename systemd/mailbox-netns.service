@@ -1,0 +1,14 @@
+[Unit]
+Description=Mailbox isolated network namespace (mailbox-gmail)
+After=network-online.target docker.service
+Wants=network-online.target
+Before=mailbox-poll.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/mailbox/scripts/mailbox-netns.sh setup
+TimeoutStartSec=30s
+
+[Install]
+WantedBy=multi-user.target

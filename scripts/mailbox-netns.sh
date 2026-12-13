@@ -124,6 +124,29 @@ render_private_hosts() {
   done
 }
 
+detect_fwd_chain() {
+  if iptables -n -L DOCKER-USER >/dev/null 2>&1; then
+    printf 'DOCKER-USER\n'
+  else
+    printf 'FORWARD\n'
+  fi
+}
+
+ensure_forward_rules() {
+  local uplink=$1 ns_ip=$2 fwd_chain
+  fwd_chain=$(detect_fwd_chain)
+  if ! iptables -C "$fwd_chain" -i "$uplink" -o "$VETH_HOST" -d "$ns_ip" \
+    -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null; then
+    iptables -I "$fwd_chain" 1 -i "$uplink" -o "$VETH_HOST" -d "$ns_ip" \
+      -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  fi
+  if ! iptables -C "$fwd_chain" -i "$VETH_HOST" -o "$uplink" -s "$ns_ip" \
+    -p tcp --dport 993 -j ACCEPT 2>/dev/null; then
+    iptables -I "$fwd_chain" 1 -i "$VETH_HOST" -o "$uplink" -s "$ns_ip" \
+      -p tcp --dport 993 -j ACCEPT
+  fi
+}
+
 setup_netns() {
   local host_ip=${HOST_CIDR%/*}
   local ns_ip=${NS_CIDR%/*}
@@ -153,13 +176,18 @@ EOF
     printf 'ip -n %q route replace default via %q\n' "$NETNS_NAME" "$host_ip"
     printf 'sysctl -q -w net.ipv4.ip_forward=1\n'
     printf '# --- host nat ---\n%s\n' "$nat_ruleset"
+    printf '# --- host forward (DOCKER-USER if present, else FORWARD) ---\n'
+    printf 'iptables -I <fwd-chain> 1 -i %q -o %q -s %q -p tcp --dport 993 -j ACCEPT\n' \
+      "$VETH_HOST" "$uplink" "$ns_ip"
+    printf 'iptables -I <fwd-chain> 1 -i %q -o %q -d %q -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT\n' \
+      "$uplink" "$VETH_HOST" "$ns_ip"
     printf '# --- netns deny-by-default (%s) ---\n%s\n' "$NETNS_NAME" "$base_ruleset"
     return 0
   fi
 
   [ "$(id -u)" -eq 0 ] || die "must run as root (or use --dry-run)"
   local tool
-  for tool in ip nft sysctl awk; do
+  for tool in ip nft iptables sysctl awk; do
     command -v "$tool" >/dev/null 2>&1 || die "required tool not found: $tool"
   done
 
@@ -194,6 +222,7 @@ table ip mailbox_nat {
   }
 }
 EOF
+  ensure_forward_rules "$uplink" "$ns_ip"
   printf '%s\n' "$base_ruleset" | ip netns exec "$NETNS_NAME" nft -f -
 }
 
