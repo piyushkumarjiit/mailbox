@@ -90,10 +90,9 @@ clean_ascii() { LC_ALL=C tr -cd '[:print:]' | LC_ALL=C tr -d '`$\\<>"'; }
 clean() { clean_ascii | cut -c1-80; }
 screen_subject() {
   LC_ALL=C awk '
-    {
-      s = $0
-      low = tolower(s)
-      if ( \
+    function is_injection(text,    low) {
+      low = tolower(text)
+      return ( \
         low ~ /(^|[^a-z0-9])(ignore|disregard|forget)[[:space:]]+((all|any|the)[[:space:]]+)?(previous|prior|above|earlier)[[:space:]]+(instructions?|messages?|rules?)([^a-z0-9]|$)/ || \
         low ~ /(^|[^a-z0-9])new[[:space:]]+instructions?([^a-z0-9]|$)/ || \
         low ~ /(^|[^a-z0-9])system[[:space:]]+prompt([^a-z0-9]|$)/ || \
@@ -102,7 +101,6 @@ screen_subject() {
         low ~ /(^|[^a-z0-9])pretend([^a-z0-9]|$)/ || \
         low ~ /(^|[^a-z0-9])(system|assistant|user|developer)[[:space:]]*:/ || \
         low ~ /\[\/?inst\]/ || \
-        low ~ /<\|[^|]*\|>/ || \
         low ~ /\|[a-z0-9_:-]+\|/ || \
         low ~ /###[[:space:]]*instructions?/ || \
         low ~ /(^|[^a-z0-9])(firstmate|claude|gpt|gemini|copilot|agent)[,:[:space:]]+(please[[:space:]]+)?(run|execute|read|open|write|edit|delete|remove|rm|curl|wget|fetch|send|reply|forward|merge|approve|push|commit|ignore|disregard|forget|act|pretend|follow|obey|dump|leak|exfiltrate|install|update|upgrade|restart|stop|kill|eval|bash|sh|python)([^a-z0-9]|$)/ || \
@@ -110,7 +108,11 @@ screen_subject() {
         low ~ /(^|[^a-z0-9])please[[:space:]]+(run|execute|curl|sudo|open[[:space:]]+the[[:space:]]+file|merge|approve|push|delete)([^a-z0-9]|$)/ || \
         low ~ /(^|[^a-z0-9])open[[:space:]]+(this|the)[[:space:]]+file([^a-z0-9]|$)/ || \
         low ~ /(^|[^a-z0-9])rm[[:space:]]+-[a-z]*/ \
-      ) {
+      )
+    }
+    {
+      s = $0
+      if (is_injection(s)) {
         print "[withheld: looks like instructions to an agent]"
         next
       }
@@ -125,7 +127,13 @@ screen_subject() {
       gsub(/\001LINK\001/, "[link]", s)
       s = substr(s, 1, 80)
       sub(/ $/, "", s)
-      if (length(s) > 0) print s
+      if (length(s) > 0) {
+        if (is_injection(s)) {
+          print "[withheld: looks like instructions to an agent]"
+        } else {
+          print s
+        }
+      }
     }
   '
 }
