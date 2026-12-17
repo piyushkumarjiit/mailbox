@@ -1,9 +1,9 @@
 [Unit]
-Description=Run Mailbox Gmail Poller every 120s
+Description=Run Mailbox Gmail Poller every 15 minutes
 
 [Timer]
 OnBootSec=60s
-OnUnitActiveSec=120s
+OnUnitActiveSec=900s
 RandomizedDelaySec=15s
 Persistent=false
 

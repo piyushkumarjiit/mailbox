@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # firstmate-mailbox-check.sh - Pull-only watcher shim for Firstmate.
 # Lists ONLY released regular filenames matching ^[a-f0-9]{24}\.txt$ (oldest first).
-# NEVER opens, cats, greps, or reads any bytes of any released file.
+# Reads ONLY the trusted AUTHENTICATED-FROM header and the first quoted
+# "| Subject:" line (sanitized to printable ASCII, capped at 80 chars) of each
+# NEW released file; never reads or prints any other body line.
 
 set -euo pipefail
 
@@ -80,6 +82,10 @@ done
 chmod 0600 "$tmp_notified"
 mv -f "$tmp_notified" "$NOTIFIED_FILE"
 
+clean() { LC_ALL=C tr -cd '[:print:]' | LC_ALL=C tr -d '`$\\<>"' | cut -c1-80; }
 for id in "${new_ids[@]}"; do
-  printf 'new-message id=%s file=file://%s/%s.txt\n' "$id" "$RELEASED_DIR" "$id"
+  f="$RELEASED_DIR/$id.txt"
+  from=$(head -n 20 "$f" 2>/dev/null | awk '/^--- BEGIN UNTRUSTED/{exit} /^AUTHENTICATED-FROM: /{sub(/^AUTHENTICATED-FROM: /,""); print; exit}' | clean || true)
+  subj=$(head -n 40 "$f" 2>/dev/null | awk 'f && /^\| Subject: /{sub(/^\| Subject: /,""); print; exit} /^--- BEGIN UNTRUSTED/{f=1}' | clean || true)
+  printf 'new-message from=%s subject(untrusted)="%s" id=%s file=file://%s/%s.txt\n' "${from:-unknown}" "${subj:-none}" "$id" "$RELEASED_DIR" "$id"
 done
