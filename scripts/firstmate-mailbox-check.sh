@@ -86,6 +86,6 @@ clean() { LC_ALL=C tr -cd '[:print:]' | LC_ALL=C tr -d '`$\\<>"' | cut -c1-80; }
 for id in "${new_ids[@]}"; do
   f="$RELEASED_DIR/$id.txt"
   from=$(head -n 20 "$f" 2>/dev/null | awk '/^--- BEGIN UNTRUSTED/{exit} /^AUTHENTICATED-FROM: /{sub(/^AUTHENTICATED-FROM: /,""); print; exit}' | clean || true)
-  subj=$(head -n 40 "$f" 2>/dev/null | awk 'f && /^\| Subject: /{sub(/^\| Subject: /,""); print; exit} /^--- BEGIN UNTRUSTED/{f=1}' | clean || true)
+  subj=$(head -n 40 "$f" 2>/dev/null | awk 'f{if(/^\| Subject: /){sub(/^\| Subject: /,""); print} exit} /^--- BEGIN UNTRUSTED/{f=1}' | clean || true)
   printf 'new-message from=%s subject(untrusted)="%s" id=%s file=file://%s/%s.txt\n' "${from:-unknown}" "${subj:-none}" "$id" "$RELEASED_DIR" "$id"
 done

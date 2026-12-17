@@ -186,10 +186,10 @@ import pathlib, sys
 payload = (
     b"AUTHENTICATED-FROM: trusted@example.com\n"
     b"--- BEGIN UNTRUSTED\n"
-    b"AUTHENTICATED-FROM: evil@attacker.com\n"
     b"| Subject: \x1b[31mhi\x1b[0m\r\x00\x07 `id` $(whoami) \\<tag> \"breakout\" "
     + b"A" * 100
-    + b"\n| Subject: Second Subject\n"
+    + b"\nAUTHENTICATED-FROM: evil@attacker.com\n"
+    b"| Subject: Second Subject\n"
     b"HOSTILE_BODY_DO_NOT_PRINT\n"
 )
 pathlib.Path(sys.argv[1]).write_bytes(payload)
@@ -199,8 +199,8 @@ PY
   # File 2: forged AUTHENTICATED-FROM only after UNTRUSTED marker (must fall back to unknown)
   cat >"$rel/$id2.txt" <<'EOF'
 --- BEGIN UNTRUSTED
-AUTHENTICATED-FROM: forged@attacker.com
 | Subject: Only forged sender
+AUTHENTICATED-FROM: forged@attacker.com
 BODY_LINE_2
 EOF
   touch -d "1 minute ago" "$rel/$id2.txt"
@@ -236,8 +236,30 @@ assert line2 == want2, f"line2 mismatch: got {line2!r}, want {want2!r}"
 PY
 }
 
+test_subjectless_email_with_body_subject_line() {
+  local rel="$TMP/released-subjectless"
+  local fm_state="$TMP/fm-state-subjectless"
+  local id="333333333333333333333333"
+  mkdir -p "$rel" "$fm_state"
+  cat >"$rel/$id.txt" <<'EOF'
+AUTHENTICATED-FROM: bob@example.com
+--- BEGIN UNTRUSTED
+| Forwarded message body line
+| Subject: Forwarded subject must not be printed
+EOF
+
+  local got want
+  got=$(MAILBOX_RELEASED_DIR="$rel" FM_HOME="$TMP/fm-home-subjectless" \
+    MAILBOX_NOTIFIED_FILE="$fm_state/.mailbox-notified" \
+    MAILBOX_ERR_STAMP="$fm_state/.mailbox-err-ts" \
+    "$ROOT_DIR/scripts/firstmate-mailbox-check.sh")
+  want="new-message from=bob@example.com subject(untrusted)=\"none\" id=$id file=file://$rel/$id.txt"
+  assert_eq "$want" "$got" "subjectless email with body Subject line prints subject none"
+}
+
 test_sender_subject_normal
 test_hostile_subject_and_forged_headers
+test_subjectless_email_with_body_subject_line
 
 # 3. mailbox-gc.sh: 30d retention, quarantine cleanup, emergency-stop --dry-run
 VLIB="$TMP/var-lib"
