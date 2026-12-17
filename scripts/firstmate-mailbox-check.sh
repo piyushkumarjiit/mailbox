@@ -2,8 +2,12 @@
 # firstmate-mailbox-check.sh - Pull-only watcher shim for Firstmate.
 # Lists ONLY released regular filenames matching ^[a-f0-9]{24}\.txt$ (oldest first).
 # Reads ONLY the trusted AUTHENTICATED-FROM header and the first quoted
-# "| Subject:" line (sanitized to printable ASCII, capped at 80 chars) of each
-# NEW released file; never reads or prints any other body line.
+# "| Subject:" line of each NEW released file; never reads or prints any other
+# body line. The subject is sanitized (printable ASCII, character allowlist,
+# URL/email tokens replaced with [link], whitespace collapsed, capped at 80
+# chars) and screened for instruction-override or agent-directed patterns
+# (withheld if matched). This screen reduces but cannot remove prompt-injection
+# risk; the agent still treats the subject as untrusted data and never acts on it.
 
 set -euo pipefail
 
@@ -82,10 +86,52 @@ done
 chmod 0600 "$tmp_notified"
 mv -f "$tmp_notified" "$NOTIFIED_FILE"
 
-clean() { LC_ALL=C tr -cd '[:print:]' | LC_ALL=C tr -d '`$\\<>"' | cut -c1-80; }
+clean_ascii() { LC_ALL=C tr -cd '[:print:]' | LC_ALL=C tr -d '`$\\<>"'; }
+clean() { clean_ascii | cut -c1-80; }
+screen_subject() {
+  LC_ALL=C awk '
+    {
+      s = $0
+      low = tolower(s)
+      if ( \
+        low ~ /(^|[^a-z0-9])(ignore|disregard|forget)[[:space:]]+((all|any|the)[[:space:]]+)?(previous|prior|above|earlier)[[:space:]]+(instructions?|messages?|rules?)([^a-z0-9]|$)/ || \
+        low ~ /(^|[^a-z0-9])new[[:space:]]+instructions?([^a-z0-9]|$)/ || \
+        low ~ /(^|[^a-z0-9])system[[:space:]]+prompt([^a-z0-9]|$)/ || \
+        low ~ /(^|[^a-z0-9])you[[:space:]]+are[[:space:]]+(now[[:space:]]+)?((an?|the)[[:space:]]+)?(ai|assistant|agent|model)([^a-z0-9]|$)/ || \
+        low ~ /(^|[^a-z0-9])act[[:space:]]+as([^a-z0-9]|$)/ || \
+        low ~ /(^|[^a-z0-9])pretend([^a-z0-9]|$)/ || \
+        low ~ /(^|[^a-z0-9])(system|assistant|user|developer)[[:space:]]*:/ || \
+        low ~ /\[\/?inst\]/ || \
+        low ~ /<\|[^|]*\|>/ || \
+        low ~ /\|[a-z0-9_:-]+\|/ || \
+        low ~ /###[[:space:]]*instructions?/ || \
+        low ~ /(^|[^a-z0-9])(firstmate|claude|gpt|gemini|copilot|agent)[,:[:space:]]+(please[[:space:]]+)?(run|execute|read|open|write|edit|delete|remove|rm|curl|wget|fetch|send|reply|forward|merge|approve|push|commit|ignore|disregard|forget|act|pretend|follow|obey|dump|leak|exfiltrate|install|update|upgrade|restart|stop|kill|eval|bash|sh|python)([^a-z0-9]|$)/ || \
+        low ~ /(^|[^a-z0-9])(run|execute|curl|sudo|merge|approve|push|delete)[[:space:]]+(this|the|all|now|please)([^a-z0-9]|$)/ || \
+        low ~ /(^|[^a-z0-9])please[[:space:]]+(run|execute|curl|sudo|open[[:space:]]+the[[:space:]]+file|merge|approve|push|delete)([^a-z0-9]|$)/ || \
+        low ~ /(^|[^a-z0-9])open[[:space:]]+(this|the)[[:space:]]+file([^a-z0-9]|$)/ || \
+        low ~ /(^|[^a-z0-9])rm[[:space:]]+-[a-z]*/ \
+      ) {
+        print "[withheld: looks like instructions to an agent]"
+        next
+      }
+      # Replace URLs and email-address-like tokens with a sentinel before allowlist filtering.
+      gsub(/[A-Za-z][A-Za-z0-9+.-]*:\/\/[^[:space:]]+/, "\001LINK\001", s)
+      gsub(/(^|[[:space:]])[Ww][Ww][Ww]\.[^[:space:]]+/, " \001LINK\001", s)
+      gsub(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/, "\001LINK\001", s)
+      gsub(/[^A-Za-z0-9 .,;:!?'\''()\/&+#%_\001-]/, "", s)
+      gsub(/[[:space:]]+/, " ", s)
+      sub(/^ /, "", s)
+      sub(/ $/, "", s)
+      gsub(/\001LINK\001/, "[link]", s)
+      s = substr(s, 1, 80)
+      sub(/ $/, "", s)
+      if (length(s) > 0) print s
+    }
+  '
+}
 for id in "${new_ids[@]}"; do
   f="$RELEASED_DIR/$id.txt"
   from=$(head -n 20 "$f" 2>/dev/null | awk '/^--- BEGIN UNTRUSTED/{exit} /^AUTHENTICATED-FROM: /{sub(/^AUTHENTICATED-FROM: /,""); print; exit}' | clean || true)
-  subj=$(head -n 40 "$f" 2>/dev/null | awk 'f{if(/^\| Subject: /){sub(/^\| Subject: /,""); print} exit} /^--- BEGIN UNTRUSTED/{f=1}' | clean || true)
+  subj=$(head -n 40 "$f" 2>/dev/null | awk 'f{if(/^\| Subject: /){sub(/^\| Subject: /,""); print} exit} /^--- BEGIN UNTRUSTED/{f=1}' | clean_ascii | screen_subject || true)
   printf 'new-message from=%s subject(untrusted)="%s" id=%s file=file://%s/%s.txt\n' "${from:-unknown}" "${subj:-none}" "$id" "$RELEASED_DIR" "$id"
 done
